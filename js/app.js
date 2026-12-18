@@ -14,7 +14,7 @@ if (!C.supabaseUrl || !C.supabaseKey) {
 const sb = window.supabase.createClient(C.supabaseUrl, C.supabaseKey);
 
 /* ---------- state ---------- */
-let user = null, authMode = "in", authErr = "", recovering = false;
+let user = null, authMode = "in", authNote = "", recovering = false, notMe = false;
 let D = null;          // everything loaded from the database
 let draw = null;       // organiser's draw in progress, on this phone only
 let channel = null, loading = null, stale = false, timer = null;
@@ -28,6 +28,8 @@ function message(e) {
   const m = (e && e.message) || "Something went wrong.";
   if (/failed to fetch|network|load failed/i.test(m)) return "No connection. Check your signal and try again.";
   if (/invalid login/i.test(m)) return "That email and password don't match.";
+  if (/email not confirmed/i.test(m)) return "Confirm your email first. Open the link we emailed you, then sign in.";
+  if (/not authorized|sending confirmation|email rate limit/i.test(m)) return "The confirmation email couldn't be sent. Message the organiser.";
   if (/already registered/i.test(m)) return "That email already has an account. Sign in instead.";
   return m;
 }
@@ -118,11 +120,12 @@ function authView() {
   const up = authMode === "up", reset = authMode === "reset";
   return `<section class="court"><h1>${up ? "Join Shuttle Night" : reset ? "Reset your password" : "Sign in to Shuttle Night"}</h1>
     <p>Weekly doubles: say you're in, see the teams, enter scores.</p></section>
+  ${authNote ? `<section class="card" role="status"><h2 style="margin:0">Check your email</h2><p>${esc(authNote)}</p></section>` : ""}
   <form class="card" data-form="auth" novalidate>
     ${up ? `<label>Your name, as the group knows you<input id="a-name" autocomplete="nickname" maxlength="40" required></label>` : ""}
     <label>Email<input id="a-email" type="email" autocomplete="email" inputmode="email" required></label>
     ${reset ? "" : `<label>Password${up ? ", at least 8 characters" : ""}<input id="a-pass" type="password" autocomplete="${up ? "new-password" : "current-password"}" minlength="8" required></label>`}
-    <p class="err" id="a-err" role="alert">${esc(authErr)}</p>
+    <p class="err" id="a-err" role="alert"></p>
     <button class="go">${up ? "Create account" : reset ? "Email me a reset link" : "Sign in"}</button>
     <div class="row"><button type="button" class="link" data-do="mode" data-v="${up || reset ? "in" : "up"}">${up || reset ? "I have an account" : "New here? Create an account"}</button>
     ${!up && !reset ? `<button type="button" class="link" data-do="mode" data-v="${C.emailResets ? "reset" : "forgot"}">Forgot password</button>` : ""}</div>
@@ -135,6 +138,17 @@ function waitingView() {
   return `<section class="court"><h1>${s === "pending" ? "Waiting for approval" : "No access"}</h1>
     <p>${s === "pending" ? `You signed up as ${esc(D.me.requested_name || D.me.email)}. The organiser needs to approve you, then this page opens by itself.` : "This account can't open Shuttle Night. Message the organiser if that's a mistake."}</p>
     <div class="row"><button data-do="reload">Check again</button><button data-do="signout">Sign out</button></div></section>`;
+}
+
+const needsName = () => D.me.player_id && !D.me.name_confirmed_at;
+function confirmNameView() {
+  const p = D.P[D.me.player_id], t = totals(p.id);
+  return `<section class="court"><h1>Are you ${esc(p.name)}?</h1><p>Confirm your name so your replies, scores and record go to the right player.</p></section>
+  ${notMe ? `<form class="card" data-form="notme" novalidate><label>Your name, as the group knows you<input id="nm-name" maxlength="40" autocomplete="nickname"></label><p class="err" role="alert"></p>
+      <p class="muted">This goes back to the organiser, who links you to the right player.</p><div class="row"><button class="go">Send to organiser</button><button type="button" data-do="notme" data-v="">Back</button></div></form>`
+    : `<section class="card"><p>${t.nights ? `${esc(p.name)} has played ${t.nights} night${t.nights > 1 ? "s" : ""}, with ${t.w} wins and ${t.l} losses.` : `${esc(p.name)} hasn't played a recorded night yet.`}</p>
+      <div class="row"><button class="go" data-do="itsme">Yes, I'm ${esc(p.name)}</button><button data-do="notme" data-v="1">That's not me</button></div></section>`}
+  <div><button class="link" data-do="signout">Sign out</button></div>`;
 }
 
 /* ---------- night ---------- */
@@ -251,7 +265,7 @@ function manageView() {
   return `<h1>Manage</h1>
   <section><h2>Waiting for approval</h2>${pend.length ? `<p class="muted" style="margin-bottom:10px">Only approve people you recognise. Check the name and email before linking them to a player.</p><ul class="list">${pend.map(review).join("")}</ul>` : `<p class="muted">Nobody waiting. Send players the app link to sign up.</p>`}</section>
   <section class="row"><button class="go" data-do="newnight">Add a night</button><button data-do="newplayer">Add player</button><button data-do="sharelink">App link for WhatsApp</button></section>
-  <section><h2>Members</h2><ul class="list">${mem.map(p => `<li><span class="grow"><b>${esc(p.player_id ? name(p.player_id) : "No player linked")}</b>${p.is_organiser ? " (organiser)" : ""}<small>${esc(p.email)}</small></span>${p.user_id === D.me.user_id ? "" : `<button data-do="member" data-u="${p.user_id}">Change</button>`}</li>`).join("")}</ul></section>
+  <section><h2>Members</h2><ul class="list">${mem.map(p => `<li><span class="grow"><b>${esc(p.player_id ? name(p.player_id) : "No player linked")}</b>${p.is_organiser ? " (organiser)" : ""}<small>${esc(p.email)}${p.player_id && !p.name_confirmed_at ? ". Name not confirmed yet" : ""}</small></span>${p.user_id === D.me.user_id ? "" : `<button data-do="member" data-u="${p.user_id}">Change</button>`}</li>`).join("")}</ul></section>
   ${blk.length ? `<section><h2>Declined</h2><ul class="list">${blk.map(review).join("")}</ul></section>` : ""}`;
 }
 function startDraw(s) {
@@ -350,6 +364,7 @@ function render() {
   else if (!user) { tabs.hidden = true; h = authView(); }
   else if (!D) { tabs.hidden = true; h = `<p class="muted pad">Loading...</p>`; }
   else if (D.me.status !== "approved") { tabs.hidden = true; h = waitingView(); }
+  else if (needsName()) { tabs.hidden = true; h = confirmNameView(); }
   else {
     const id = route.replace(/^[a-z]+-/, ""), pend = D.profiles.filter(p => p.status === "pending").length;
     let tab = "night";
@@ -378,8 +393,10 @@ window.addEventListener("hashchange", () => { if (sheet.open) sheet.close(); ren
 /* ---------- actions ---------- */
 const DO = {
   reload: () => refresh(),
-  mode: b => { if (b.dataset.v === "forgot") return toast("Ask the organiser to reset your login, then sign up again."); authMode = b.dataset.v; authErr = ""; render(); },
+  mode: b => { if (b.dataset.v === "forgot") return toast("Ask the organiser to reset your login, then sign up again."); authMode = b.dataset.v; authNote = ""; render(); },
   signout: async () => { await sb.auth.signOut({ scope: "local" }); },
+  itsme: b => act(() => sb.rpc("confirm_name", { p_is_me: true, p_name: null }), "Thanks, you're all set", b),
+  notme: b => { notMe = !!b.dataset.v; render(); },
   password: () => openSheet(passwordForm("Change password").replace('class="card" ', "")),
   close: () => sheet.close(),
   att: b => { const on = b.getAttribute("aria-pressed") === "true"; return act(() => sb.rpc("set_attendance", { p_session: b.dataset.s, p_status: on ? null : b.dataset.v }), on ? "Reply removed" : b.dataset.v === "in" ? "You're in" : "Marked out", b); },
@@ -450,8 +467,13 @@ const FORMS = {
       if (!v("a-name")) return err("Enter your name.");
       if (password.length < 8) return err("Use at least 8 characters for the password.");
       const d = ok(await sb.auth.signUp({ email, password, options: { data: { name: v("a-name") }, emailRedirectTo: appUrl() } }));
-      if (!d.session) { authMode = "in"; render(); toast("Check your email to confirm the account, then sign in."); }
+      if (!d.session) { authMode = "in"; authNote = `We sent a link to ${email}. Open it to confirm your email, then sign in here. It can land in junk.`; render(); scrollTo(0, 0); }
     } else ok(await sb.auth.signInWithPassword({ email, password }));
+  },
+  async notme() {
+    const n = $("nm-name").value.trim();
+    if (!n) throw new Error("Enter your name.");
+    ok(await sb.rpc("confirm_name", { p_is_me: false, p_name: n })); notMe = false; toast("Sent to the organiser"); refresh();
   },
   async password() {
     const p = $("np").value;
