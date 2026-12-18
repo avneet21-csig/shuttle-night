@@ -90,3 +90,13 @@ textarea{width:100%;min-height:220px;font:.9rem/1.4 ui-monospace,monospace;backg
 #toast{position:fixed;left:50%;bottom:calc(90px + env(safe-area-inset-bottom));transform:translateX(-50%);background:#14231d;color:#fff;border-radius:8px;padding:12px 18px;width:max-content;max-width:calc(100vw - 32px);opacity:0;pointer-events:none;transition:opacity .2s;z-index:20}
 #toast.on{opacity:1}
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
+.plain{margin:0;padding-left:20px;display:grid;gap:4px}
+fieldset{border:1px solid var(--line);border-radius:8px;margin:0;padding:6px 12px;display:grid;grid-template-columns:1fr 1fr;gap:0 10px}
+legend{font-weight:600;font-size:.92rem;padding:0 4px}
+.tick{display:flex;align-items:center;gap:10px;min-height:44px;font-weight:500;font-size:1rem}
+.owing{display:flex;justify-content:space-between;gap:4px 14px;flex-wrap:wrap;background:var(--gold);color:#1b1408;border-radius:10px;padding:14px 16px;text-decoration:none}
+.gone{color:var(--mute)}.gone>b{text-decoration:line-through}
+.grid2{align-items:end}
+.tag{background:var(--soft);color:var(--green);border-radius:6px;padding:2px 8px;font-size:.82rem;font-weight:600}
+.role{display:flex;gap:12px;align-items:flex-start;font-size:1rem}.role small{display:block;font-weight:400;color:var(--mute);font-size:.88rem}
+.list li.dayrow{min-height:0;padding:8px 14px;background:var(--bg);font-weight:600;font-size:.88rem;color:var(--mute)}
