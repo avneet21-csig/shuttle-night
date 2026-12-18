@@ -1,9 +1,11 @@
 -- Shuttle Night database. Run once in Supabase > SQL Editor on a new project.
--- Access model: a new account can read nothing until an organiser approves it.
+-- Access model: a new account can read nothing until the owner approves it.
 -- Members read everything except other people's emails, set their own attendance and enter scores.
--- Organisers also manage players, nights, draws and members.
--- The owner also assigns roles and reads the activity log. Nobody else can change the owner or an organiser.
--- Money: each player sees only their own entries. Organisers and the player in charge of money see and add all.
+-- The owner can do everything, and alone approves people, sets permissions and reads the activity log.
+-- Permissions, off unless the owner turns them on for a player:
+--   can_nights  add, edit, delete, finish and reopen nights
+--   can_draws   draw teams, add players, edit ratings, correct locked scores
+--   can_money   add money owing, record payments, see every balance (everyone else sees only their own)
 
 create schema if not exists private;
 
@@ -13,7 +15,9 @@ create table public.players (
   name text not null check (char_length(btrim(name)) between 1 and 40),
   level int not null default 3 check (level between 1 and 5),
   active boolean not null default true,
-  treasurer boolean not null default false,   -- looks after money owing
+  can_nights boolean not null default false,
+  can_draws boolean not null default false,
+  can_money boolean not null default false,
   created_at timestamptz not null default now()
 );
 create unique index players_name_key on public.players (lower(name));
@@ -23,8 +27,7 @@ create table public.profiles (
   email text not null,
   requested_name text not null default '',
   status text not null default 'pending' check (status in ('pending', 'approved', 'blocked')),
-  is_organiser boolean not null default false,
-  is_owner boolean not null default false,   -- always an organiser too
+  is_owner boolean not null default false,
   player_id uuid unique references public.players (id) on delete set null,
   name_confirmed_at timestamptz,       -- set when the person confirms the linked player is them
   created_at timestamptz not null default now()
@@ -86,7 +89,7 @@ create table public.money (
 );
 create index money_player on public.money (player_id);
 
--- What organisers and the person in charge of money did. Only the owner can read it, and nobody can edit it.
+-- What the owner and people with permissions did. Only the owner can read it, and nobody can edit it.
 create table public.activity (
   id bigint generated always as identity primary key,
   at timestamptz not null default now(),
@@ -100,10 +103,6 @@ create function private.is_member() returns boolean
 language sql stable security definer set search_path = '' as
 $$ select exists (select 1 from public.profiles where user_id = (select auth.uid()) and status = 'approved') $$;
 
-create function private.is_organiser() returns boolean
-language sql stable security definer set search_path = '' as
-$$ select exists (select 1 from public.profiles where user_id = (select auth.uid()) and status = 'approved' and is_organiser) $$;
-
 create function private.is_owner() returns boolean
 language sql stable security definer set search_path = '' as
 $$ select exists (select 1 from public.profiles where user_id = (select auth.uid()) and status = 'approved' and is_owner) $$;
@@ -112,12 +111,12 @@ create function private.my_player() returns uuid
 language sql stable security definer set search_path = '' as
 $$ select player_id from public.profiles where user_id = (select auth.uid()) and status = 'approved' $$;
 
--- Money: organisers, plus any player an organiser has put in charge of it.
-create function private.can_money() returns boolean
+-- The owner, or an approved person who has confirmed their name and whose player has the permission.
+create function private.can(p_perm text) returns boolean
 language sql stable security definer set search_path = '' as
 $$ select exists (select 1 from public.profiles pr left join public.players pl on pl.id = pr.player_id
-  where pr.user_id = (select auth.uid()) and pr.status = 'approved' and pr.name_confirmed_at is not null
-  and (pr.is_organiser or coalesce(pl.treasurer, false))) $$;
+  where pr.user_id = (select auth.uid()) and pr.status = 'approved' and (pr.is_owner or (pr.name_confirmed_at is not null
+    and case p_perm when 'nights' then pl.can_nights when 'draws' then pl.can_draws when 'money' then pl.can_money end))) $$;
 
 create function private.need_confirmed_name() returns void
 language plpgsql stable security definer set search_path = '' as $$
@@ -154,7 +153,9 @@ begin
   if new.name <> old.name then perform private.log(format('Renamed %s to %s', old.name, new.name)); end if;
   if new.level <> old.level then perform private.log(format('Changed %s''s rating from %s to %s', new.name, old.level, new.level)); end if;
   if new.active <> old.active then perform private.log(format('Marked %s as %s', new.name, case when new.active then 'playing' else 'not playing' end)); end if;
-  if new.treasurer <> old.treasurer then perform private.log(format(case when new.treasurer then 'Put %s in charge of money' else 'Took %s off money' end, new.name)); end if;
+  if new.can_nights <> old.can_nights then perform private.log(format('Turned %s "Can organise nights" for %s', case when new.can_nights then 'on' else 'off' end, new.name)); end if;
+  if new.can_draws <> old.can_draws then perform private.log(format('Turned %s "Can organise draws" for %s', case when new.can_draws then 'on' else 'off' end, new.name)); end if;
+  if new.can_money <> old.can_money then perform private.log(format('Turned %s "Can add amount owing" for %s', case when new.can_money then 'on' else 'off' end, new.name)); end if;
   return new;
 end $$;
 create trigger log_players after insert or update on public.players for each row execute function private.log_players();
@@ -168,8 +169,6 @@ begin
       when 'blocked' then format('Removed or declined %s%s', new.email, coalesce(' (' || v_name || ')', ''))
       else format('Said they are not %s, and asked to be %s', v_name, new.requested_name) end);
   elsif new.player_id is distinct from old.player_id then perform private.log(format('Linked %s to %s', new.email, v_name)); end if;
-  if new.is_organiser <> old.is_organiser then
-    perform private.log(format(case when new.is_organiser then 'Made %s an organiser' else 'Removed %s as organiser' end, coalesce(v_name, new.email))); end if;
   return new;
 end $$;
 create trigger log_profiles after update on public.profiles for each row execute function private.log_profiles();
@@ -296,10 +295,10 @@ language plpgsql security definer set search_path = '' as $$
 declare v_me uuid := private.my_player(); v_who uuid := coalesce(p_player, private.my_player());
 begin
   perform private.need_confirmed_name();
-  if v_who is null then raise exception 'Your login is not linked to a player yet. Ask the organiser.'; end if;
-  if v_who is distinct from v_me and not private.is_organiser() then raise exception 'You can only change your own attendance.'; end if;
+  if v_who is null then raise exception 'Your login is not linked to a player yet. Ask the owner.'; end if;
+  if v_who is distinct from v_me and not private.can('nights') then raise exception 'You can only change your own attendance.'; end if;
   if not exists (select 1 from public.sessions where id = p_session and status = 'open') then
-    raise exception 'Teams are already drawn. Message the organiser.'; end if;
+    raise exception 'Teams are already drawn. Message whoever runs the draw.'; end if;
   if p_status is null then
     delete from public.attendance where session_id = p_session and player_id = v_who;
   else
@@ -323,10 +322,10 @@ begin
   if (p_a is null) <> (p_b is null) then raise exception 'Enter both scores.'; end if;
   if p_a = p_b then raise exception 'A game cannot end level.'; end if;
   if p_a not between 0 and 99 or p_b not between 0 and 99 then raise exception 'Scores must be between 0 and 99.'; end if;
-  if not private.is_organiser() and (
+  if not private.can('draws') and (
     (m.stage = 'rr' and exists (select 1 from public.matches where session_id = s.id and stage <> 'rr' and sa is not null)) or
     (m.stage = 'semi' and exists (select 1 from public.matches where session_id = s.id and stage in ('final', 'third') and sa is not null))
-  ) then raise exception 'The next stage has started. Only the organiser can change this score.'; end if;
+  ) then raise exception 'The next stage has started. Only someone who can organise draws can change this score.'; end if;
   update public.matches set sa = p_a, sb = p_b,
     scored_by = case when p_a is null then null else private.my_player() end,
     scored_at = case when p_a is null then null else now() end where id = p_match;
@@ -339,7 +338,7 @@ create function public.save_draw(p_session uuid, p_teams jsonb, p_matches jsonb,
 language plpgsql security definer set search_path = '' as $$
 declare s public.sessions; n int := jsonb_array_length(p_teams);
 begin
-  if not private.is_organiser() then raise exception 'Only an organiser can draw teams.'; end if;
+  if not private.can('draws') then raise exception 'You need the "Can organise draws" permission.'; end if;
   select * into s from public.sessions where id = p_session for update;
   if not found then raise exception 'That night no longer exists.'; end if;
   if s.status = 'done' then raise exception 'This night is finished.'; end if;
@@ -369,7 +368,7 @@ create function public.set_night_status(p_session uuid, p_status text) returns v
 language plpgsql security definer set search_path = '' as $$
 declare s public.sessions;
 begin
-  if not private.is_organiser() then raise exception 'Only an organiser can do that.'; end if;
+  if not private.can(case when p_status = 'open' then 'draws' else 'nights' end) then raise exception 'You do not have permission to do that.'; end if;
   select * into s from public.sessions where id = p_session for update;
   if not found then raise exception 'That night no longer exists.'; end if;
   if p_status = 'done' and s.status = 'live' then
@@ -389,13 +388,12 @@ create function public.review_member(p_user uuid, p_approve boolean, p_player uu
 language plpgsql security definer set search_path = '' as $$
 declare pr public.profiles; v_player uuid := p_player;
 begin
-  if not private.is_organiser() then raise exception 'Only an organiser can approve members.'; end if;
+  if not private.is_owner() then raise exception 'Only the owner can approve people.'; end if;
   if p_user = (select auth.uid()) then raise exception 'You cannot change your own access.'; end if;
   select * into pr from public.profiles where user_id = p_user for update;
   if not found then raise exception 'That account no longer exists.'; end if;
-  if (pr.is_organiser or pr.is_owner) and not private.is_owner() then raise exception 'Only the owner can change an organiser.'; end if;
   if not p_approve then
-    update public.profiles set status = 'blocked', player_id = null, name_confirmed_at = null, is_organiser = false where user_id = p_user; return;
+    update public.profiles set status = 'blocked', player_id = null, name_confirmed_at = null where user_id = p_user; return;
   end if;
   if v_player is null then
     if pr.requested_name = '' then raise exception 'Choose a player to link.'; end if;
@@ -409,36 +407,28 @@ exception when unique_violation then
   raise exception 'A player with that name already exists. Link it instead of creating a new one.';
 end $$;
 
--- First sign-in after approval: "that's me", or "not me" with the right name, which goes back to the organiser.
+-- First sign-in after approval: "that's me", or "not me" with the right name, which goes back to the owner.
 create function public.confirm_name(p_is_me boolean, p_name text default null) returns void
 language plpgsql security definer set search_path = '' as $$
 declare pr public.profiles; v_name text := left(btrim(coalesce(p_name, '')), 40);
 begin
   select * into pr from public.profiles where user_id = (select auth.uid()) and status = 'approved' for update;
   if not found then raise exception 'Your account is waiting for approval.'; end if;
-  if pr.player_id is null then raise exception 'Your login is not linked to a player yet. Ask the organiser.'; end if;
+  if pr.player_id is null then raise exception 'Your login is not linked to a player yet. Ask the owner.'; end if;
   if p_is_me then
     update public.profiles set name_confirmed_at = now() where user_id = pr.user_id;
   else
-    if pr.name_confirmed_at is not null then raise exception 'Your name is already confirmed. Ask the organiser to change it.'; end if;
-    if pr.is_organiser then raise exception 'Ask another organiser to change your player.'; end if;
+    if pr.name_confirmed_at is not null then raise exception 'Your name is already confirmed. Ask the owner to change it.'; end if;
+    if pr.is_owner then raise exception 'The owner''s player is set in Supabase.'; end if;
     if v_name = '' then raise exception 'Enter your name.'; end if;
     update public.profiles set status = 'pending', player_id = null, requested_name = v_name where user_id = pr.user_id;
   end if;
 end $$;
 
-create function public.set_organiser(p_user uuid, p_on boolean) returns void
-language plpgsql security definer set search_path = '' as $$
-begin
-  if not private.is_owner() then raise exception 'Only the owner can assign roles.'; end if;
-  if p_user = (select auth.uid()) then raise exception 'You are the owner, so you are always an organiser.'; end if;
-  update public.profiles set is_organiser = p_on where user_id = p_user and status = 'approved';
-end $$;
-
 create function public.add_money(p_kind text, p_players uuid[], p_cents int, p_note text default '') returns void
 language plpgsql security definer set search_path = '' as $$
 begin
-  if not private.can_money() then raise exception 'Only the person looking after money can do that.'; end if;
+  if not private.can('money') then raise exception 'You need the "Can add amount owing" permission.'; end if;
   if coalesce(array_length(p_players, 1), 0) = 0 then raise exception 'Choose at least one player.'; end if;
   if p_cents is null or p_cents not between 1 and 200000 then raise exception 'Enter an amount from $0.01 to $2,000.'; end if;
   insert into public.money (player_id, kind, cents, note, added_by)
@@ -451,7 +441,7 @@ end $$;
 create function public.remove_money(p_id uuid) returns void
 language plpgsql security definer set search_path = '' as $$
 begin
-  if not private.can_money() then raise exception 'Only the person looking after money can do that.'; end if;
+  if not private.can('money') then raise exception 'You need the "Can add amount owing" permission.'; end if;
   update public.money set removed_at = now(), removed_by = private.my_player() where id = p_id and removed_at is null;
   if found then
     perform private.log(format('Removed a %s, %s for %s%s', m.kind, to_char(m.cents / 100.0, 'FM$999990.00'), p.name, coalesce(': ' || nullif(m.note, ''), '')))
@@ -459,15 +449,16 @@ begin
   end if;
 end $$;
 
-create function public.set_treasurer(p_player uuid, p_on boolean) returns void
+-- Works before the person has signed up: it applies once their login is linked to the player.
+create function public.set_permissions(p_player uuid, p_nights boolean, p_draws boolean, p_money boolean) returns void
 language plpgsql security definer set search_path = '' as $$
 begin
-  if not private.is_owner() then raise exception 'Only the owner can assign roles.'; end if;
-  update public.players set treasurer = p_on where id = p_player;
+  if not private.is_owner() then raise exception 'Only the owner can set permissions.'; end if;
+  update public.players set can_nights = p_nights, can_draws = p_draws, can_money = p_money where id = p_player;
 end $$;
 
 -- The owner: run by hand in the SQL Editor after signing up. The app cannot call it.
-create function private.make_organiser(p_email text, p_player_name text) returns text
+create function private.make_owner(p_email text, p_player_name text) returns text
 language plpgsql set search_path = '' as $$
 declare v_player uuid; v_user uuid;
 begin
@@ -475,8 +466,8 @@ begin
   if v_user is null then raise exception 'No account for %. Sign up in the app first.', p_email; end if;
   select id into v_player from public.players where lower(name) = lower(btrim(p_player_name));
   if v_player is null then insert into public.players (name) values (btrim(p_player_name)) returning id into v_player; end if;
-  update public.profiles set status = 'approved', is_organiser = true, is_owner = true, player_id = v_player, name_confirmed_at = now() where user_id = v_user;
-  return p_email || ' is now the owner and an organiser, playing as ' || p_player_name;
+  update public.profiles set status = 'approved', is_owner = true, player_id = v_player, name_confirmed_at = now() where user_id = v_user;
+  return p_email || ' is now the owner, playing as ' || p_player_name;
 end $$;
 
 -- ---------- one row per player per night ----------
@@ -507,19 +498,19 @@ alter table public.money enable row level security;
 alter table public.activity enable row level security;
 
 create policy "members read" on public.players for select to authenticated using ((select private.is_member()));
-create policy "organisers add" on public.players for insert to authenticated with check ((select private.is_organiser()));
-create policy "organisers edit" on public.players for update to authenticated using ((select private.is_organiser())) with check ((select private.is_organiser()));
+create policy "draws add" on public.players for insert to authenticated with check ((select private.can('draws')));
+create policy "draws edit" on public.players for update to authenticated using ((select private.can('draws'))) with check ((select private.can('draws')));
 create policy "members read" on public.sessions for select to authenticated using ((select private.is_member()));
-create policy "organisers add" on public.sessions for insert to authenticated with check ((select private.is_organiser()) and status = 'open');
-create policy "organisers edit" on public.sessions for update to authenticated using ((select private.is_organiser())) with check ((select private.is_organiser()));
-create policy "organisers remove open nights" on public.sessions for delete to authenticated using ((select private.is_organiser()) and status = 'open');
+create policy "nights add" on public.sessions for insert to authenticated with check ((select private.can('nights')) and status = 'open');
+create policy "nights edit" on public.sessions for update to authenticated using ((select private.can('nights'))) with check ((select private.can('nights')));
+create policy "nights remove while open" on public.sessions for delete to authenticated using ((select private.can('nights')) and status = 'open');
 create policy "members read" on public.attendance for select to authenticated using ((select private.is_member()));
 create policy "members read" on public.matches for select to authenticated using ((select private.is_member()));
-create policy "own profile, organisers all" on public.profiles for select to authenticated
-  using (user_id = (select auth.uid()) or (select private.is_organiser()));
+create policy "own profile, owner all" on public.profiles for select to authenticated
+  using (user_id = (select auth.uid()) or (select private.is_owner()));
 create policy "owner reads" on public.activity for select to authenticated using ((select private.is_owner()));
-create policy "own money, or looking after it" on public.money for select to authenticated
-  using ((select private.can_money()) or player_id = (select private.my_player()));
+create policy "own money, or can add it" on public.money for select to authenticated
+  using ((select private.can('money')) or player_id = (select private.my_player()));
 
 revoke all on public.players, public.profiles, public.sessions, public.attendance, public.matches, public.money, public.activity, public.player_nights from public, anon, authenticated;
 grant usage on schema public to authenticated;
@@ -530,12 +521,12 @@ grant insert (name, starts_at, venue, duration), update (name, starts_at, venue,
 revoke all on all functions in schema public from public, anon, authenticated;
 grant execute on function public.set_attendance(uuid, text, uuid), public.set_score(uuid, int, int),
   public.save_draw(uuid, jsonb, jsonb, int, int, int, text, boolean, int), public.set_night_status(uuid, text),
-  public.review_member(uuid, boolean, uuid), public.set_organiser(uuid, boolean),
+  public.review_member(uuid, boolean, uuid),
   public.confirm_name(boolean, text) to authenticated;
-grant execute on function public.add_money(text, uuid[], int, text), public.remove_money(uuid), public.set_treasurer(uuid, boolean) to authenticated;
+grant execute on function public.add_money(text, uuid[], int, text), public.remove_money(uuid), public.set_permissions(uuid, boolean, boolean, boolean) to authenticated;
 revoke all on all functions in schema private from public, anon, authenticated;
 grant usage on schema private to authenticated;
-grant execute on function private.is_member(), private.is_organiser(), private.my_player(), private.can_money(), private.is_owner() to authenticated;
+grant execute on function private.is_member(), private.my_player(), private.is_owner(), private.can(text) to authenticated;
 
 -- ---------- live updates ----------
 do $$ begin
