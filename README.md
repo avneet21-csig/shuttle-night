@@ -18,7 +18,7 @@ The database enforces these rules (`supabase/schema.sql`), not just the screens.
 ## Set up from scratch
 
 1. Create a Supabase project. In SQL Editor, run `supabase/schema.sql` once.
-2. In Authentication > Sign In / Providers > Email, turn off **Confirm email**. Supabase's built-in sender only reaches the project's own team, so players would never get the email. Organiser approval is what lets people in.
+2. In Authentication > URL Configuration, set the Site URL to the app's address. In Authentication > Emails > SMTP Settings, add your own email sender. Supabase's built-in sender only reaches the project's own team, so players can't confirm their email without one.
 3. Put the Project URL and publishable key in `config.js`. Both are designed to be public. Never commit a secret key or the database password.
 4. In GitHub, Settings > Pages, deploy from the `main` branch, root folder.
 5. Sign up in the app, then run this in SQL Editor with your email and player name:
@@ -27,11 +27,19 @@ The database enforces these rules (`supabase/schema.sql`), not just the screens.
    select private.make_organiser('you@example.com', 'Your player name');
    ```
 
+## How a player joins
+
+1. They sign up with their name, email and a password, and open the link emailed to them.
+2. An organiser approves them in Manage and links them to a player.
+3. At first sign-in the app asks "Are you Jay?". They confirm, or say no and send the right name back to the organiser.
+
+They can't reply or enter scores until their name is confirmed.
+
 ## Password resets
 
 Without an email sender, reset a login by deleting it in Supabase (Authentication > Users). The player signs up again and an organiser links them to the same player. Their history is kept.
 
-For self-service resets, add a custom SMTP sender in Supabase, set the Site URL to the app's address, then set `emailResets: true` in `config.js`.
+For self-service resets, once the SMTP sender works, set `emailResets: true` in `config.js`.
 
 ## Good to know
 
