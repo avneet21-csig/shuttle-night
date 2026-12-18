@@ -22,6 +22,7 @@ create table public.profiles (
   status text not null default 'pending' check (status in ('pending', 'approved', 'blocked')),
   is_organiser boolean not null default false,
   player_id uuid unique references public.players (id) on delete set null,
+  name_confirmed_at timestamptz,       -- set when the person confirms the linked player is them
   created_at timestamptz not null default now()
 );
 
@@ -79,6 +80,14 @@ $$ select exists (select 1 from public.profiles where user_id = (select auth.uid
 create function private.my_player() returns uuid
 language sql stable security definer set search_path = '' as
 $$ select player_id from public.profiles where user_id = (select auth.uid()) and status = 'approved' $$;
+
+create function private.need_confirmed_name() returns void
+language plpgsql stable security definer set search_path = '' as $$
+begin
+  if not private.is_member() then raise exception 'Your account is waiting for approval.'; end if;
+  if not exists (select 1 from public.profiles where user_id = (select auth.uid()) and name_confirmed_at is not null) then
+    raise exception 'Confirm your name first.'; end if;
+end $$;
 
 -- Every new login gets a pending profile.
 create function private.new_user() returns trigger
@@ -186,7 +195,7 @@ create function public.set_attendance(p_session uuid, p_status text, p_player uu
 language plpgsql security definer set search_path = '' as $$
 declare v_me uuid := private.my_player(); v_who uuid := coalesce(p_player, private.my_player());
 begin
-  if not private.is_member() then raise exception 'Your account is waiting for approval.'; end if;
+  perform private.need_confirmed_name();
   if v_who is null then raise exception 'Your login is not linked to a player yet. Ask the organiser.'; end if;
   if v_who is distinct from v_me and not private.is_organiser() then raise exception 'You can only change your own attendance.'; end if;
   if not exists (select 1 from public.sessions where id = p_session and status = 'open') then
@@ -203,7 +212,7 @@ create function public.set_score(p_match uuid, p_a int, p_b int) returns void
 language plpgsql security definer set search_path = '' as $$
 declare m public.matches; s public.sessions;
 begin
-  if not private.is_member() then raise exception 'Your account is waiting for approval.'; end if;
+  perform private.need_confirmed_name();
   select * into m from public.matches where id = p_match;
   if not found then raise exception 'That match no longer exists. The teams may have been redrawn.'; end if;
   select * into s from public.sessions where id = m.session_id for update;  -- one score at a time per night
@@ -285,7 +294,7 @@ begin
   select * into pr from public.profiles where user_id = p_user for update;
   if not found then raise exception 'That account no longer exists.'; end if;
   if not p_approve then
-    update public.profiles set status = 'blocked', player_id = null, is_organiser = false where user_id = p_user; return;
+    update public.profiles set status = 'blocked', player_id = null, name_confirmed_at = null, is_organiser = false where user_id = p_user; return;
   end if;
   if v_player is null then
     if pr.requested_name = '' then raise exception 'Choose a player to link.'; end if;
@@ -293,9 +302,28 @@ begin
   elsif exists (select 1 from public.profiles where player_id = v_player and user_id <> p_user) then
     raise exception 'Another login is already linked to that player.';
   end if;
-  update public.profiles set status = 'approved', player_id = v_player where user_id = p_user;
+  update public.profiles set status = 'approved', player_id = v_player,
+    name_confirmed_at = case when player_id = v_player then name_confirmed_at end where user_id = p_user;
 exception when unique_violation then
   raise exception 'A player with that name already exists. Link it instead of creating a new one.';
+end $$;
+
+-- First sign-in after approval: "that's me", or "not me" with the right name, which goes back to the organiser.
+create function public.confirm_name(p_is_me boolean, p_name text default null) returns void
+language plpgsql security definer set search_path = '' as $$
+declare pr public.profiles; v_name text := left(btrim(coalesce(p_name, '')), 40);
+begin
+  select * into pr from public.profiles where user_id = (select auth.uid()) and status = 'approved' for update;
+  if not found then raise exception 'Your account is waiting for approval.'; end if;
+  if pr.player_id is null then raise exception 'Your login is not linked to a player yet. Ask the organiser.'; end if;
+  if p_is_me then
+    update public.profiles set name_confirmed_at = now() where user_id = pr.user_id;
+  else
+    if pr.name_confirmed_at is not null then raise exception 'Your name is already confirmed. Ask the organiser to change it.'; end if;
+    if pr.is_organiser then raise exception 'Ask another organiser to change your player.'; end if;
+    if v_name = '' then raise exception 'Enter your name.'; end if;
+    update public.profiles set status = 'pending', player_id = null, requested_name = v_name where user_id = pr.user_id;
+  end if;
 end $$;
 
 create function public.set_organiser(p_user uuid, p_on boolean) returns void
@@ -315,7 +343,7 @@ begin
   if v_user is null then raise exception 'No account for %. Sign up in the app first.', p_email; end if;
   select id into v_player from public.players where lower(name) = lower(btrim(p_player_name));
   if v_player is null then insert into public.players (name) values (btrim(p_player_name)) returning id into v_player; end if;
-  update public.profiles set status = 'approved', is_organiser = true, player_id = v_player where user_id = v_user;
+  update public.profiles set status = 'approved', is_organiser = true, player_id = v_player, name_confirmed_at = now() where user_id = v_user;
   return p_email || ' is now an organiser, playing as ' || p_player_name;
 end $$;
 
@@ -365,7 +393,8 @@ grant insert (name, starts_at, venue), update (name, starts_at, venue, note), de
 revoke all on all functions in schema public from public, anon, authenticated;
 grant execute on function public.set_attendance(uuid, text, uuid), public.set_score(uuid, int, int),
   public.save_draw(uuid, jsonb, jsonb, int, int, int, text, boolean), public.set_night_status(uuid, text),
-  public.review_member(uuid, boolean, uuid), public.set_organiser(uuid, boolean) to authenticated;
+  public.review_member(uuid, boolean, uuid), public.set_organiser(uuid, boolean),
+  public.confirm_name(boolean, text) to authenticated;
 revoke all on all functions in schema private from public, anon, authenticated;
 grant usage on schema private to authenticated;
 grant execute on function private.is_member(), private.is_organiser(), private.my_player() to authenticated;
