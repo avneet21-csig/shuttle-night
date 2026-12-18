@@ -12,6 +12,8 @@ Plain HTML, CSS and JavaScript on GitHub Pages. Supabase handles logins and data
 | Set own attendance, enter scores | No | No | Yes | Yes |
 | See emails, approve members | No | No | No | Yes |
 | Draw teams, change ratings, finish a night | No | No | No | Yes |
+| See own money owing | No | No | Yes | Yes |
+| See and add money for everyone | No | No | Only if in charge of money | Yes |
 
 The database enforces these rules (`supabase/schema.sql`), not just the screens.
 
@@ -26,6 +28,10 @@ The database enforces these rules (`supabase/schema.sql`), not just the screens.
    ```sql
    select private.make_organiser('you@example.com', 'Your player name');
    ```
+
+## Roles
+
+The owner is the account set up with `private.make_organiser`. Only the owner assigns roles (Manage > Members and roles) and reads the activity log. Organisers run everything else, so one can cover while the owner is away, but they can't change the owner or another organiser.
 
 ## How a player joins
 
