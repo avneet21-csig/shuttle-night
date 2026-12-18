@@ -49,6 +49,7 @@ For self-service resets, once the SMTP sender works, set `emailResets: true` in 
 
 ## Good to know
 
+- After changing a script, the stylesheet or config.js, bump the `?v=` number in `index.html` so phones load the new files together.
 - Supabase pauses free projects after about a week without activity. Resume it from the dashboard. Data is kept.
 - The free plan has no automatic backups.
 - Keep player names, ratings and results out of this repository. It is public.
