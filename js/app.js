@@ -631,6 +631,23 @@ document.addEventListener("submit", async e => {
   finally { b.disabled = false; }
 });
 
+/* ---------- new versions ---------- */
+// An app left open keeps its old code. Compare the version in index.html on return and every 5 minutes, and reload when nothing is half done.
+const version = t => (t.match(/app\.js\?v=([\w-]+)/) || [])[1], running = version([...document.scripts].map(x => x.src).join(" "));
+async function checkVersion() {
+  if (document.hidden) return;
+  try {
+    const r = await fetch("./?check=" + Date.now(), { cache: "no-store" }), next = r.ok && version(await r.text());
+    const typing = [...view.querySelectorAll("input:not([type=checkbox])")].some(e => e.value);
+    if (!next || next === running || sheet.open || (draw && draw.teams) || typing) return;
+    if (sessionStorage.getItem("shuttle-version") === next) return;   // one try per version, never a loop
+    sessionStorage.setItem("shuttle-version", next);
+    location.reload();
+  } catch (e) { /* offline or storage off: try again later */ }
+}
+document.addEventListener("visibilitychange", checkVersion);
+setInterval(checkVersion, 300000);
+
 /* ---------- start ---------- */
 sb.auth.onAuthStateChange((event, session) => {
   if (event === "PASSWORD_RECOVERY") recovering = true;
