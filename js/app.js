@@ -1,0 +1,501 @@
+(function () {
+"use strict";
+const L = window.Logic, C = window.SHUTTLE_CONFIG || {}, TZ = "Australia/Sydney";
+const $ = id => document.getElementById(id), view = $("view"), sheet = $("sheet");
+const esc = s => String(s == null ? "" : s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const day = (d, o) => new Intl.DateTimeFormat("en-AU", { timeZone: TZ, ...(o || { weekday: "short", day: "numeric", month: "short" }) }).format(new Date(d));
+const clockTime = d => day(d, { hour: "numeric", minute: "2-digit" });
+const ordinal = n => n + (["th", "st", "nd", "rd"][n % 100 > 10 && n % 100 < 14 ? 0 : n % 10] || "th");
+
+if (!C.supabaseUrl || !C.supabaseKey) {
+  view.innerHTML = `<div class="card"><h1>Not connected yet</h1><p>Add the Supabase project URL and publishable key to <b>config.js</b>. The README has the steps.</p></div>`;
+  return;
+}
+const sb = window.supabase.createClient(C.supabaseUrl, C.supabaseKey);
+
+/* ---------- state ---------- */
+let user = null, authMode = "in", authErr = "", recovering = false;
+let D = null;          // everything loaded from the database
+let draw = null;       // organiser's draw in progress, on this phone only
+let channel = null, loading = null, stale = false, timer = null;
+
+const ok = r => { if (r.error) throw r.error; return r.data; };
+async function all(make) {   // the API returns at most 1,000 rows a call
+  let out = [];
+  for (let i = 0; ; i += 1000) { const d = ok(await make().range(i, i + 999)); out = out.concat(d); if (d.length < 1000) return out; }
+}
+function message(e) {
+  const m = (e && e.message) || "Something went wrong.";
+  if (/failed to fetch|network|load failed/i.test(m)) return "No connection. Check your signal and try again.";
+  if (/invalid login/i.test(m)) return "That email and password don't match.";
+  if (/already registered/i.test(m)) return "That email already has an account. Sign in instead.";
+  return m;
+}
+let toastTimer;
+function toast(t) { $("toast").textContent = t; $("toast").classList.add("on"); clearTimeout(toastTimer); toastTimer = setTimeout(() => $("toast").classList.remove("on"), 4000); }
+function sync(t) { $("sync").textContent = t || ""; }
+
+/* ---------- loading ---------- */
+async function load() {
+  if (loading) { stale = true; return loading; }
+  loading = (async () => {
+    do {
+      stale = false;
+      const uid = user && user.id;
+      if (!uid) return;
+      const profiles = await all(() => sb.from("profiles").select("*").order("created_at").order("user_id"));
+      const me = profiles.find(p => p.user_id === uid);
+      if (!me || me.status !== "approved") { if (user && user.id === uid) D = { me: me || { status: "missing" }, profiles: [] }; continue; }
+      const [players, sessions, attendance, nights] = await Promise.all([
+        all(() => sb.from("players").select("*").order("name").order("id")),
+        all(() => sb.from("sessions").select("*").order("starts_at", { ascending: false }).order("id")),
+        all(() => sb.from("attendance").select("*").order("session_id").order("player_id")),
+        all(() => sb.from("player_nights").select("*").order("session_id").order("player_id"))
+      ]);
+      const route = location.hash.slice(1), wanted = new Set(sessions.filter(s => s.status === "live").map(s => s.id));
+      if (route.startsWith("night-")) wanted.add(route.slice(6));
+      const ids = [...wanted].filter(id => sessions.some(s => s.id === id));
+      const matches = ids.length ? await all(() => sb.from("matches").select("*").in("session_id", ids).order("round").order("slot").order("id")) : [];
+      if (!user || user.id !== uid) return;
+      D = { me, profiles, players, sessions, attendance, nights, matches, loaded: new Set(ids),
+        P: Object.fromEntries(players.map(p => [p.id, p])), S: Object.fromEntries(sessions.map(s => [s.id, s])) };
+    } while (stale);
+    sync("");
+  })();
+  try { await loading; } catch (e) { sync("Offline"); if (!D) view.innerHTML = `<div class="card"><p class="err">${esc(message(e))}</p><button data-do="reload">Try again</button></div>`; throw e; }
+  finally { loading = null; }
+}
+const refresh = () => load().then(render, () => {});
+function later() { clearTimeout(timer); timer = setTimeout(refresh, 250); }
+function listen() {
+  if (channel) return;
+  channel = sb.channel("shuttle");
+  ["players", "profiles", "sessions", "attendance", "matches"].forEach(table => channel.on("postgres_changes", { event: "*", schema: "public", table }, later));
+  channel.subscribe();
+}
+// Safety net if live updates drop out: check every 20 seconds while a night is on, and on return to the app.
+setInterval(() => { if (user && !document.hidden && D && D.me && (D.me.status !== "approved" || D.sessions.some(s => s.status === "live"))) refresh(); }, 20000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden && user) refresh(); });
+window.addEventListener("online", () => { if (user) refresh(); });
+
+async function act(fn, done, btn) {
+  if (btn) btn.disabled = true;
+  try { ok(await fn()); if (done) toast(done); await load().catch(() => {}); render(); return true; }
+  catch (e) { toast(message(e)); if (btn) btn.disabled = false; return false; }
+}
+
+/* ---------- helpers ---------- */
+const org = () => D.me.is_organiser;
+const name = id => (D.P[id] || { name: "Former player" }).name;
+const lvl = id => (D.P[id] || { level: 3 }).level;
+const matchesOf = s => D.matches.filter(m => m.session_id === s.id);
+const att = (s, p) => (D.attendance.find(a => a.session_id === s.id && a.player_id === p) || {}).status;
+const lineup = (s, t, wc) => {
+  const ids = s.teams[t].players, n = ids.map(i => esc(name(i)));
+  if (ids.length === 1) n.push(`<span class="wild">${wc ? esc(name(wc)) + " (wildcard)" : "wildcard"}</span>`);
+  return n.join(" &amp; ");
+};
+const dot = t => `<span class="dot" style="background:${/^#[0-9a-f]{6}$/i.test(t.color) ? t.color : "#777"}"></span>`;
+function totals(pid) {
+  const t = { p: 0, w: 0, l: 0, d: 0, titles: 0, nights: 0 };
+  D.nights.filter(n => n.player_id === pid).forEach(n => {
+    t.p += n.p; t.w += n.w; t.l += n.l; t.d += n.d;
+  });
+  D.sessions.filter(s => s.status === "done").forEach(s => {
+    const i = s.teams.findIndex(x => x.players.includes(pid));
+    if (i < 0) return;
+    t.nights++; if (s.placings && s.placings[0] === i) t.titles++;
+  });
+  return t;
+}
+const currentNights = () => {
+  const live = D.sessions.filter(s => s.status === "live"), open = D.sessions.filter(s => s.status === "open").sort((a, b) => a.starts_at < b.starts_at ? -1 : 1);
+  return live.concat(open);
+};
+
+/* ---------- signed-out screens ---------- */
+function authView() {
+  const up = authMode === "up", reset = authMode === "reset";
+  return `<section class="court"><h1>${up ? "Join Shuttle Night" : reset ? "Reset your password" : "Sign in to Shuttle Night"}</h1>
+    <p>Weekly doubles: say you're in, see the teams, enter scores.</p></section>
+  <form class="card" data-form="auth" novalidate>
+    ${up ? `<label>Your name, as the group knows you<input id="a-name" autocomplete="nickname" maxlength="40" required></label>` : ""}
+    <label>Email<input id="a-email" type="email" autocomplete="email" inputmode="email" required></label>
+    ${reset ? "" : `<label>Password${up ? ", at least 8 characters" : ""}<input id="a-pass" type="password" autocomplete="${up ? "new-password" : "current-password"}" minlength="8" required></label>`}
+    <p class="err" id="a-err" role="alert">${esc(authErr)}</p>
+    <button class="go">${up ? "Create account" : reset ? "Email me a reset link" : "Sign in"}</button>
+    <div class="row"><button type="button" class="link" data-do="mode" data-v="${up || reset ? "in" : "up"}">${up || reset ? "I have an account" : "New here? Create an account"}</button>
+    ${!up && !reset ? `<button type="button" class="link" data-do="mode" data-v="${C.emailResets ? "reset" : "forgot"}">Forgot password</button>` : ""}</div>
+  </form>`;
+}
+const passwordForm = title => `<form class="card" data-form="password"><h2>${title}</h2><label>New password, at least 8 characters
+  <input id="np" type="password" autocomplete="new-password" minlength="8" required></label><button class="go">Save password</button></form>`;
+function waitingView() {
+  const s = D.me.status;
+  return `<section class="court"><h1>${s === "pending" ? "Waiting for approval" : "No access"}</h1>
+    <p>${s === "pending" ? `You signed up as ${esc(D.me.requested_name || D.me.email)}. The organiser needs to approve you, then this page opens by itself.` : "This account can't open Shuttle Night. Message the organiser if that's a mistake."}</p>
+    <div class="row"><button data-do="reload">Check again</button><button data-do="signout">Sign out</button></div></section>`;
+}
+
+/* ---------- night ---------- */
+function openNight(s) {
+  const mine = D.me.player_id && att(s, D.me.player_id), inn = [], out = [], none = [];
+  D.players.forEach(p => { const a = att(s, p.id); (a === "in" ? inn : a === "out" ? out : p.active ? none : []).push(p); });
+  return `<section class="court"><h1>${esc(s.name)}</h1><p>${day(s.starts_at, { weekday: "long", day: "numeric", month: "long" })}, ${clockTime(s.starts_at)}${s.venue ? " at " + esc(s.venue) : ""}</p>
+    ${D.me.player_id ? `<div class="row"><button data-do="att" data-s="${s.id}" data-v="in" aria-pressed="${mine === "in"}">I'm in</button>
+    <button data-do="att" data-s="${s.id}" data-v="out" aria-pressed="${mine === "out"}">I'm out</button></div>` : ""}</section>
+  <section><h2>${inn.length} in</h2><div class="names">${inn.map(p => `<span>${esc(p.name)}</span>`).join("") || `<p class="muted">Nobody yet.</p>`}</div></section>
+  ${out.length ? `<section><h2>${out.length} out</h2><div class="names">${out.map(p => `<span class="out">${esc(p.name)}</span>`).join("")}</div></section>` : ""}
+  ${none.length ? `<section><h2>${none.length} yet to reply</h2><div class="names">${none.map(p => `<span class="out">${esc(p.name)}</span>`).join("")}</div></section>` : ""}
+  ${org() ? `<section class="card"><h2 style="margin:0">Organiser</h2><div class="row"><a class="btn go" href="#draw-${s.id}">Draw teams</a>
+    <button data-do="invite" data-s="${s.id}">WhatsApp reminder</button><button data-do="editnight" data-s="${s.id}">Edit night</button></div></section>` : ""}`;
+}
+function gameCard(s, m, title, next, la, lb) {
+  const side = (t, score, won, label) => t == null ? `<span class="side muted"><span class="dot" style="background:var(--line)"></span>${label}<strong></strong></span>`
+    : `<span class="side${won ? " win" : ""}">${dot(s.teams[t])}<span>${lineup(s, t, m.wildcard)}</span><strong>${score == null ? "" : score}</strong></span>`;
+  const can = s.status === "live" && m.team_a != null, tag = can ? "button" : "div";
+  return `<${tag} class="game${next ? " next" : ""}"${can ? ` data-do="score" data-m="${m.id}"` : ""}><span class="ct"><span>${title}</span>${can ? `<span>${m.sa == null ? "Tap to score" : m.scored_by ? "By " + esc(name(m.scored_by)) : ""}</span>` : ""}</span>
+    ${side(m.team_a, m.sa, m.sa > m.sb, la)}${side(m.team_b, m.sb, m.sb > m.sa, lb)}</${tag}>`;
+}
+function nightView(s) {
+  if (s.status === "open") return openNight(s);
+  if (!D.loaded.has(s.id)) return `<p class="muted pad">Loading scores...</p>`;
+  const ms = matchesOf(s), rr = ms.filter(m => m.stage === "rr"), get = st => ms.filter(m => m.stage === st), live = s.status === "live";
+  const rounds = [...new Set(rr.map(m => m.round))].sort((a, b) => a - b), cur = rounds.find(r => rr.some(m => m.round === r && m.sa == null));
+  const playable = ms.filter(m => m.stage !== "rr" && m.team_a != null && m.sa == null);
+  const st = L.standings(s.teams.length, ms), cut = s.knockout === "semis" ? 4 : s.knockout === "final" ? 2 : 0;
+  const done = ms.filter(m => m.sa != null).length, odd = s.teams.some(t => t.players.length === 1), oneByOne = s.courts === 1 || (odd && s.teams.length === 4);
+  let h = `<section class="court"><h1>${esc(s.name)}</h1><p>${day(s.starts_at, { weekday: "long", day: "numeric", month: "long" })}${s.venue ? " at " + esc(s.venue) : ""}</p>
+    <p>${s.teams.length} teams, games to ${s.points}. ${done} of ${ms.length} games scored.</p>
+    ${live ? `<div class="row"><span class="big" id="clock"></span><button data-do="clock" id="clockbtn"></button><button data-do="clockreset">Reset clock</button></div>` : ""}</section>`;
+  if (s.placings) h += `<section class="champ"><span>Champions</span><b>${lineup(s, s.placings[0]).replace('class="wild"', "")}</b>
+    ${s.placings.slice(1, 3).map((t, i) => `<span>${i ? "3rd" : "2nd"}: ${lineup(s, t).replace('class="wild"', "")}</span>`).join("")}</section>`;
+  if (s.note) h += `<p class="muted">${esc(s.note)}</p>`;
+  const rrHtml = rounds.map(r => {
+    const gs = rr.filter(m => m.round === r), on = new Set(gs.flatMap(m => [m.team_a, m.team_b]));
+    const rest = s.teams.map((t, i) => i).filter(i => !on.has(i));
+    return `<div class="round"><h3>Round ${r} ${live && r === cur ? `<span class="now">On court now</span>` : rest.length ? `<span>Resting: ${rest.map(i => esc(s.teams[i].players.map(name).join(" & "))).join(", ")}</span>` : ""}</h3>
+      <div class="games">${gs.map(m => gameCard(s, m, "Court " + (m.slot + 1), live && r === cur && m.sa == null)).join("")}</div></div>`;
+  });
+  let ko = "";
+  if (get("semi").length) ko += `<div class="round"><h3>Semi finals ${oneByOne && live ? "<span>Play one after the other</span>" : ""}</h3><div class="games">${get("semi").map((m, i) =>
+    gameCard(s, m, i ? "2nd v 3rd" : "1st v 4th", live && m.team_a != null && m.sa == null, i ? "2nd place" : "1st place", i ? "3rd place" : "4th place")).join("")}</div></div>`;
+  if (get("final").length) ko += `<div class="round"><h3>${get("third").length ? `Final and 3rd place ${oneByOne && live ? "<span>Play 3rd place first</span>" : ""}` : "Final"}</h3><div class="games">${get("final").concat(get("third")).map(m =>
+    gameCard(s, m, m.stage === "final" ? "Final" : "3rd place", live && m.team_a != null && m.sa == null, m.stage === "third" ? "Loser of semi 1" : get("semi").length ? "Winner of semi 1" : "1st place", m.stage === "third" ? "Loser of semi 2" : get("semi").length ? "Winner of semi 2" : "2nd place")).join("")}</div></div>`;
+  const koSection = ko ? `<section><h2>Knockouts</h2>${ko}</section>` : "";
+  const table = `<section><h2>Standings</h2><table><thead><tr><th>#</th><th class="l">Team</th><th>W</th><th>L</th><th class="wide">For</th><th class="wide">Against</th><th>+/-</th></tr></thead><tbody>
+    ${st.map((r, i) => `<tr class="${i < cut ? "q" : ""}"><td>${i + 1}</td><td class="l">${lineup(s, r.team)}<small>${esc(s.teams[r.team].name)}</small></td><td><b>${r.w}</b></td><td>${r.l}</td><td class="wide">${r.pf}</td><td class="wide">${r.pa}</td><td>${L.signed(r.pf - r.pa)}</td></tr>`).join("")}</tbody></table>
+    ${cut && live ? `<p class="muted" style="margin-top:8px">Top ${cut} go through. Level teams split on points difference, then points scored.</p>` : ""}</section>`;
+  const now = cur != null ? `<section><h2>Next up</h2>${rrHtml[rounds.indexOf(cur)]}</section>` : "";
+  const rest = rrHtml.filter((x, i) => rounds[i] !== cur || !live);
+  if (live) {
+    h += cur != null ? now + table + `<section><h2>Other rounds</h2>${rest.join("")}</section>` + koSection : koSection + table + `<section><h2>Round robin</h2>${rest.join("")}</section>`;
+  } else h += koSection + table + `<section><h2>Round robin</h2>${rest.join("")}</section>`;
+  h += `<section class="row"><button data-do="results" data-s="${s.id}">Results for WhatsApp</button>${org() ? live
+    ? `<button class="go" data-do="finish" data-s="${s.id}">Finish night</button>${done ? "" : `<button data-do="undraw" data-s="${s.id}">Cancel draw</button>`}<a class="btn" href="#draw-${s.id}">Redraw</a>`
+    : `<button data-do="reopen" data-s="${s.id}">Reopen to fix scores</button>` : ""}</section>`;
+  return h;
+}
+function homeView() {
+  const ns = currentNights();
+  if (!ns.length) {
+    const last = D.sessions.find(s => s.status === "done");
+    return `<section class="court"><h1>No night booked</h1><p>${org() ? "Add the next one and everyone can reply." : "The organiser hasn't added the next one yet."}</p>
+      ${org() ? `<div class="row"><button data-do="newnight">Add a night</button></div>` : ""}</section>${last ? `<section><h2>Last time</h2>${nightList([last])}</section>` : ""}`;
+  }
+  return nightView(ns[0]) + (ns.length > 1 ? `<section><h2>Also coming up</h2>${nightList(ns.slice(1))}</section>` : "");
+}
+const nightList = ss => `<ul class="list">${ss.map(s => `<li><a class="grow" href="#night-${s.id}">${esc(s.name)}<small>${day(s.starts_at)}${s.placings ? ". Won by " + s.teams[s.placings[0]].players.map(i => esc(name(i))).join(" &amp; ") : ""}</small></a></li>`).join("")}</ul>`;
+
+/* ---------- players ---------- */
+function playersView() {
+  const act = D.players.filter(p => p.active).map(p => ({ ...p, t: totals(p.id) })).sort((a, b) => b.level - a.level || (b.t.p ? b.t.w / b.t.p : 0) - (a.t.p ? a.t.w / a.t.p : 0) || b.t.d - a.t.d);
+  const off = D.players.filter(p => !p.active);
+  const row = p => `<li><span class="lv" title="Rating">${p.level}</span><a class="grow" href="#player-${p.id}">${esc(p.name)}<small>${p.t.p ? `${p.t.w}-${p.t.l}, ${L.signed(p.t.d)}${p.t.titles ? `, ${p.t.titles} title${p.t.titles > 1 ? "s" : ""}` : ""}` : "No games yet"}</small></a>
+    ${org() ? `<button data-do="editplayer" data-p="${p.id}" aria-label="Edit ${esc(p.name)}">Edit</button>` : ""}</li>`;
+  return `<section><h1>Players</h1><p class="muted" style="margin-top:6px">Ratings: ${L.LEVELS.map((n, i) => `${i + 1} ${n}`).join(", ")}. The draw uses them to balance teams.</p></section>
+    ${org() ? `<div class="row"><button data-do="newplayer">Add player</button></div>` : ""}
+    <ul class="list">${act.map(row).join("")}</ul>${off.length ? `<section><h2>Not playing at the moment</h2><ul class="list">${off.map(p => row({ ...p, t: totals(p.id) })).join("")}</ul></section>` : ""}`;
+}
+function statsView(pid) {
+  const t = totals(pid), part = {};
+  const rows = D.sessions.filter(s => s.teams.some(x => x.players.includes(pid))).map(s => {
+    const i = s.teams.findIndex(x => x.players.includes(pid)), n = D.nights.find(x => x.session_id === s.id && x.player_id === pid) || { w: 0, l: 0, d: 0 };
+    const mate = s.teams[i].players.find(x => x !== pid);
+    if (mate) { const q = part[mate] = part[mate] || { w: 0, l: 0, d: 0 }; q.w += n.w; q.l += n.l; q.d += n.d; }
+    const place = s.placings ? ordinal(s.placings.indexOf(i) + 1) : "Live";
+    return `<tr><td class="l"><a href="#night-${s.id}">${day(s.starts_at, { day: "numeric", month: "short" })}</a><small>with ${mate ? esc(name(mate)) : "wildcards"}</small></td><td>${place}</td><td>${n.w}-${n.l}</td><td>${L.signed(n.d)}</td></tr>`;
+  });
+  return `<div class="figs"><div><b>${t.w}-${t.l}</b>won-lost</div><div><b>${t.p ? Math.round(t.w / t.p * 100) + "%" : "-"}</b>win rate</div><div><b>${L.signed(t.d)}</b>points +/-</div><div><b>${t.titles}</b>title${t.titles === 1 ? "" : "s"}</div></div>
+  ${rows.length ? `<section><h2>Night by night</h2><table><thead><tr><th class="l">Night</th><th>Place</th><th>W-L</th><th>+/-</th></tr></thead><tbody>${rows.join("")}</tbody></table>
+    <p class="muted" style="margin-top:8px">W-L includes games played as someone else's wildcard partner.</p></section>` : `<p class="muted">No games yet.</p>`}`;
+}
+const playerView = p => `<section class="row"><span class="lv">${p.level}</span><h1>${esc(p.name)}</h1></section>${statsView(p.id)}`;
+function meView() {
+  const p = D.P[D.me.player_id];
+  return `${p ? playerView(p) : `<section><h1>${esc(D.me.email)}</h1><p class="muted">Your login isn't linked to a player. Ask the organiser.</p></section>`}
+    <section class="card"><h2 style="margin:0">Account</h2><p class="muted">Signed in as ${esc(D.me.email)}</p><div class="row"><button data-do="password">Change password</button><button data-do="signout">Sign out</button></div></section>`;
+}
+
+/* ---------- organiser ---------- */
+function guess(nm) {
+  const n = nm.trim().toLowerCase(), free = freePlayers();
+  return (free.find(p => p.name.toLowerCase() === n) || free.find(p => n.split(/\s+/)[0] === p.name.toLowerCase()) || (n.length > 2 && free.find(p => p.name.toLowerCase().startsWith(n) || n.startsWith(p.name.toLowerCase()))) || {}).id;
+}
+const freePlayers = () => D.players.filter(p => !D.profiles.some(x => x.player_id === p.id));
+function manageView() {
+  const pend = D.profiles.filter(p => p.status === "pending"), mem = D.profiles.filter(p => p.status === "approved"), blk = D.profiles.filter(p => p.status === "blocked");
+  const review = p => { const g = guess(p.requested_name); return `<li style="flex-wrap:wrap"><span style="flex:1 1 100%;overflow-wrap:anywhere"><b>${esc(p.requested_name || "No name given")}</b><small>${esc(p.email)}</small></span>
+    <select id="link-${p.user_id}" aria-label="Player for ${esc(p.email)}" style="flex:1 1 150px">${p.requested_name ? `<option value="">New player: ${esc(p.requested_name)}</option>` : ""}${freePlayers().map(x => `<option value="${x.id}"${x.id === g ? " selected" : ""}>${esc(x.name)}</option>`).join("")}</select>
+    <button class="go" data-do="approve" data-u="${p.user_id}">Approve</button>${p.status === "pending" ? `<button class="warn" data-do="block" data-u="${p.user_id}">Decline</button>` : ""}</li>`; };
+  return `<h1>Manage</h1>
+  <section><h2>Waiting for approval</h2>${pend.length ? `<p class="muted" style="margin-bottom:10px">Only approve people you recognise. Check the name and email before linking them to a player.</p><ul class="list">${pend.map(review).join("")}</ul>` : `<p class="muted">Nobody waiting. Send players the app link to sign up.</p>`}</section>
+  <section class="row"><button class="go" data-do="newnight">Add a night</button><button data-do="newplayer">Add player</button><button data-do="sharelink">App link for WhatsApp</button></section>
+  <section><h2>Members</h2><ul class="list">${mem.map(p => `<li><span class="grow"><b>${esc(p.player_id ? name(p.player_id) : "No player linked")}</b>${p.is_organiser ? " (organiser)" : ""}<small>${esc(p.email)}</small></span>${p.user_id === D.me.user_id ? "" : `<button data-do="member" data-u="${p.user_id}">Change</button>`}</li>`).join("")}</ul></section>
+  ${blk.length ? `<section><h2>Declined</h2><ul class="list">${blk.map(review).join("")}</ul></section>` : ""}`;
+}
+function startDraw(s) {
+  const redo = s.teams.length > 0, pick = new Set(redo ? s.teams.flatMap(t => t.players) : D.players.filter(p => att(s, p.id) === "in").map(p => p.id));
+  draw = { id: s.id, pick, courts: s.courts, points: s.points, minutes: s.minutes, laps: 0, ko: s.knockout, teams: null, games: null, sel: null };
+}
+function shuffleDraw() {
+  const ps = [...draw.pick].map(id => ({ id, level: lvl(id) })), last = D.sessions.find(s => s.status === "done"), rep = new Set();
+  if (last) last.teams.forEach(t => { if (t.players.length === 2) rep.add(L.pairKey(t.players[0], t.players[1])); });
+  draw.teams = L.drawTeams(ps, rep); draw.sel = null; plan();
+}
+const knock = () => draw.ko === "semis" && Math.ceil(draw.pick.size / 2) < 4 ? "final" : draw.ko;   // semis need 4 teams
+const laps = () => draw.laps || L.defaultLaps(Math.ceil(draw.pick.size / 2));
+function plan() { draw.games = draw.teams ? L.schedule(draw.teams, draw.courts, laps()) : null; }
+function drawView(s) {
+  if (!draw || draw.id !== s.id) startDraw(s);
+  const n = draw.pick.size, T = Math.ceil(n / 2), can = n >= L.MIN && n <= L.MAX;
+  const opt = (id, label, v, os) => `<label>${label}<select id="${id}" data-set="${id.slice(2)}">${os.map(([x, t]) => `<option value="${x}"${String(x) === String(v) ? " selected" : ""}>${t}</option>`).join("")}</select></label>`;
+  let h = `<section><h1>Draw teams</h1><p class="muted" style="margin-top:6px">${esc(s.name)}, ${day(s.starts_at)}</p></section>
+  <section><h2>${n} playing</h2><ul class="list">${D.players.filter(p => p.active || draw.pick.has(p.id)).sort((a, b) => draw.pick.has(b.id) - draw.pick.has(a.id) || b.level - a.level).map(p => `<li><label class="grow" style="display:flex;gap:12px;align-items:center;font-size:1rem"><input type="checkbox" id="pk-${p.id}" data-pick="${p.id}" ${draw.pick.has(p.id) ? "checked" : ""}>${esc(p.name)}</label>${att(s, p.id) === "out" ? `<span class="muted">said out</span>` : ""}<span class="lv">${p.level}</span></li>`).join("")}</ul></section>
+  <section class="card"><div class="grid2">${opt("d-courts", "Courts", draw.courts, [[1, 1], [2, 2], [3, 3], [4, 4]])}${opt("d-points", "Games to", draw.points, [[11, 11], [15, 15], [21, 21]])}
+    ${opt("d-laps", "Play each team", draw.laps, [[0, `Auto (${L.defaultLaps(T)}x)`], [1, "Once"], [2, "Twice"], [3, "3 times"]])}${opt("d-minutes", "Round length", draw.minutes, [[6, "6 min"], [8, "8 min"], [10, "10 min"], [12, "12 min"], [15, "15 min"]])}
+    ${opt("d-ko", "Knockouts", knock(), [...(T >= 4 ? [["semis", "Semis, final"]] : []), ["final", "Final only"], ["none", "None, table decides"]])}</div>
+    <button class="go" data-do="shuffle" ${can ? "" : "disabled"}>${draw.teams ? "Draw again" : "Draw balanced teams"}</button>
+    ${can ? "" : `<p class="muted">Tick ${L.MIN} to ${L.MAX} players.</p>`}</section>`;
+  if (draw.teams) {
+    const avg = L.average([...draw.pick].map(id => ({ level: lvl(id) }))), r = L.countRounds(draw.games);
+    const single = draw.courts === 1 || (n % 2 && T === 4), koR = knock() === "semis" ? (single ? 4 : 2) : knock() === "final" ? 1 : 0;
+    h += `<section><h2>Teams</h2><p class="muted" style="margin-bottom:10px">Tap two players to swap them.</p><div class="teams">${draw.teams.map((t, i) => `<div class="team"><b>${dot({ color: L.COLORS[i] })}${L.NAMES[i]}</b>${t.map(id =>
+      `<button data-do="swap" data-p="${id}" aria-pressed="${draw.sel === id}"><span>${esc(name(id))}</span><span>${lvl(id)}</span></button>`).join("")}${t.length === 1 ? `<span class="wild">plus a wildcard each game</span>` : ""}<span class="muted">Strength ${(t.reduce((x, id) => x + lvl(id), 0) + (t.length === 1 ? avg : 0)).toFixed(t.length === 1 ? 1 : 0)}</span></div>`).join("")}</div></section>
+    <section class="card"><p><b>${draw.games.length} round-robin games in ${r} rounds</b>, about ${(r + koR) * draw.minutes} minutes${koR ? " including knockouts" : ""}.</p>
+    <button class="go" data-do="publish">Publish teams to everyone</button></section>`;
+  }
+  return h;
+}
+
+/* ---------- dialogs ---------- */
+function openSheet(html) { sheet.innerHTML = html; if (!sheet.open) sheet.showModal(); }
+const closeBtn = `<button type="button" data-do="close">Cancel</button>`;
+function scoreSheet(m) {
+  const s = D.S[m.session_id], r = (t, id, v) => `<label class="score"><span>${lineup(s, t, m.wildcard)}</span><input id="${id}" type="number" inputmode="numeric" min="0" max="99" value="${v == null ? "" : v}" aria-label="Score"></label>`;
+  openSheet(`<form data-form="score" data-m="${m.id}" data-was="${m.sa}:${m.sb}" novalidate><h2 style="margin:0">Enter score</h2>${r(m.team_a, "s-a", m.sa)}${r(m.team_b, "s-b", m.sb)}<p class="err" id="s-err" role="alert"></p>
+    <div class="row"><button class="go">Save score</button>${closeBtn}${m.sa != null ? `<button type="button" class="warn" data-do="clearscore" data-m="${m.id}">Clear</button>` : ""}</div></form>`);
+}
+function nextNight() {   // same weekday as the last night, at least tomorrow
+  const last = D.sessions[0], d = new Date(), want = last ? new Date(last.starts_at).getDay() : 2;
+  do d.setDate(d.getDate() + 1); while (d.getDay() !== want);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}T19:00`;
+}
+const localInput = iso => { const d = new Date(iso), p = n => String(n).padStart(2, "0"); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`; };
+function nightSheet(s) {
+  const gp = D.sessions.map(x => +(x.name.match(/Grand Prix (\d+)/) || [0, 0])[1]), no = Math.max(0, ...gp) + 1;
+  openSheet(`<form data-form="night" data-s="${s ? s.id : ""}"><h2 style="margin:0">${s ? "Edit night" : "Add a night"}</h2>
+    <label>Name<input id="n-name" maxlength="60" required value="${esc(s ? s.name : "Shuttle Night Grand Prix " + no)}"></label>
+    <label>Date and time<input id="n-at" type="datetime-local" required value="${s ? localInput(s.starts_at) : nextNight()}"></label>
+    <label>Venue, optional<input id="n-venue" maxlength="120" value="${esc(s ? s.venue : (D.sessions[0] || {}).venue || "")}"></label>
+    <div class="row"><button class="go">Save night</button>${closeBtn}${s ? `<button type="button" class="warn" data-do="delnight" data-s="${s.id}">Delete</button>` : ""}</div></form>`);
+}
+function playerSheet(p) {
+  openSheet(`<form data-form="player" data-p="${p ? p.id : ""}"><h2 style="margin:0">${p ? "Edit player" : "Add player"}</h2><label>Name<input id="p-name" maxlength="40" required value="${esc(p ? p.name : "")}"></label>
+    <label>Rating<select id="p-level">${L.LEVELS.map((n, i) => `<option value="${i + 1}"${(p ? p.level : 3) === i + 1 ? " selected" : ""}>${i + 1} ${n}</option>`).join("")}</select></label>
+    <label style="display:flex;gap:10px;align-items:center"><input type="checkbox" id="p-active" ${!p || p.active ? "checked" : ""}>Playing at the moment</label>
+    <div class="row"><button class="go">Save player</button>${closeBtn}</div></form>`);
+}
+function confirmSheet(title, text, yes, fn) {
+  openSheet(`<div class="form"><h2 style="margin:0">${title}</h2><p>${text}</p><div class="row"><button class="go" id="yes">${yes}</button>${closeBtn}</div></div>`);
+  $("yes").onclick = e => { e.target.disabled = true; sheet.close(); fn(); };
+}
+async function copySheet(title, text) {
+  openSheet(`<div class="form"><h2 style="margin:0">${title}</h2><textarea id="txt" readonly aria-label="${title}"></textarea><div class="row"><button class="go" data-do="copy">Copy</button><a class="btn" id="wa" target="_blank" rel="noopener">Open WhatsApp</a><button data-do="close">Close</button></div></div>`);
+  $("txt").value = text; $("wa").href = "https://wa.me/?text=" + encodeURIComponent(text);
+}
+const appUrl = () => location.origin + location.pathname;
+
+/* ---------- round clock, on this phone ---------- */
+let clock = { end: 0, left: null };
+try { clock = JSON.parse(localStorage.getItem("shuttle-clock")) || clock; } catch (e) { /* storage off */ }
+const keepClock = () => { try { localStorage.setItem("shuttle-clock", JSON.stringify(clock)); } catch (e) { /* storage off */ } };
+const liveNight = () => D && D.sessions && D.sessions.find(s => s.status === "live");
+function tick() {
+  const el = $("clock"), s = liveNight();
+  if (!el || !s) return;
+  const left = clock.end ? Math.round((clock.end - Date.now()) / 1000) : clock.left == null ? s.minutes * 60 : clock.left, a = Math.abs(left);
+  el.textContent = (left < 0 ? "+" : "") + Math.floor(a / 60) + ":" + String(a % 60).padStart(2, "0");
+  el.classList.toggle("over", left <= 0);
+  $("clockbtn").textContent = clock.end ? "Pause" : clock.left == null ? "Start round clock" : "Resume";
+}
+setInterval(tick, 500);
+
+/* ---------- render ---------- */
+let lastHtml = "", lastRoute = "";
+function render() {
+  const route = location.hash.slice(1) || "night", tabs = $("tabs");
+  let h;
+  if (recovering && user) { tabs.hidden = true; h = passwordForm("Choose a new password"); }
+  else if (!user) { tabs.hidden = true; h = authView(); }
+  else if (!D) { tabs.hidden = true; h = `<p class="muted pad">Loading...</p>`; }
+  else if (D.me.status !== "approved") { tabs.hidden = true; h = waitingView(); }
+  else {
+    const id = route.replace(/^[a-z]+-/, ""), pend = D.profiles.filter(p => p.status === "pending").length;
+    let tab = "night";
+    if (route === "players" || route.startsWith("player-")) { tab = "players"; h = D.P[id] ? playerView(D.P[id]) : playersView(); }
+    else if (route === "history") { tab = "history"; const d = D.sessions.filter(s => s.status === "done"); h = `<h1>History</h1>${d.length ? nightList(d) : `<p class="muted">Finished nights appear here.</p>`}`; }
+    else if (route.startsWith("night-") && D.S[id]) { tab = D.S[id].status === "done" ? "history" : "night"; h = nightView(D.S[id]); if (D.S[id].status !== "open" && !D.loaded.has(id)) later(); }
+    else if (route === "me") { tab = "me"; h = meView(); }
+    else if (route === "manage" && org()) { tab = "manage"; h = manageView(); }
+    else if (route.startsWith("draw-") && org() && D.S[id] && D.S[id].status !== "done") h = drawView(D.S[id]);
+    else h = homeView();
+    tabs.hidden = false;
+    tabs.innerHTML = [["night", "Night"], ["players", "Players"], ["history", "History"], ["me", "Me"], ...(org() ? [["manage", "Manage"]] : [])]
+      .map(([k, t]) => `<a href="#${k}"${k === tab ? ' aria-current="page"' : ""}>${t}${k === "manage" && pend ? `<b>${pend}</b>` : ""}</a>`).join("");
+  }
+  if (h !== lastHtml) {   // keep half-typed fields and focus when a live update arrives
+    const keep = route === lastRoute && user ? [...view.querySelectorAll("input[id]:not([type=checkbox]),select[id^=link-]")].map(e => [e.id, e.value]) : [], f = document.activeElement && document.activeElement.id;
+    view.innerHTML = h; lastHtml = h;
+    keep.forEach(([i, v]) => { const e = $(i); if (e && (e.tagName !== "SELECT" || [...e.options].some(o => o.value === v))) e.value = v; });
+    if (f && $(f)) $(f).focus({ preventScroll: true });
+  }
+  if (route !== lastRoute) { scrollTo(0, 0); lastRoute = route; }
+  tick();
+}
+window.addEventListener("hashchange", () => { if (sheet.open) sheet.close(); render(); });
+
+/* ---------- actions ---------- */
+const DO = {
+  reload: () => refresh(),
+  mode: b => { if (b.dataset.v === "forgot") return toast("Ask the organiser to reset your login, then sign up again."); authMode = b.dataset.v; authErr = ""; render(); },
+  signout: async () => { await sb.auth.signOut({ scope: "local" }); },
+  password: () => openSheet(passwordForm("Change password").replace('class="card" ', "")),
+  close: () => sheet.close(),
+  att: b => { const on = b.getAttribute("aria-pressed") === "true"; return act(() => sb.rpc("set_attendance", { p_session: b.dataset.s, p_status: on ? null : b.dataset.v }), on ? "Reply removed" : b.dataset.v === "in" ? "You're in" : "Marked out", b); },
+  score: b => scoreSheet(D.matches.find(m => m.id === b.dataset.m)),
+  clearscore: async b => { if (await act(() => sb.rpc("set_score", { p_match: b.dataset.m, p_a: null, p_b: null }), "Score cleared", b)) sheet.close(); },
+  clock: () => {
+    if (clock.end) clock = { end: 0, left: Math.round((clock.end - Date.now()) / 1000) };
+    else clock = { end: Date.now() + (clock.left == null ? liveNight().minutes * 60 : clock.left) * 1000, left: null };
+    keepClock(); tick();
+  },
+  clockreset: () => { clock = { end: 0, left: null }; keepClock(); tick(); },
+  newnight: () => nightSheet(), editnight: b => nightSheet(D.S[b.dataset.s]),
+  delnight: b => confirmSheet("Delete this night?", "Everyone's replies for it go too. This can't be undone.", "Delete night", () => act(() => sb.from("sessions").delete().eq("id", b.dataset.s), "Night deleted")),
+  newplayer: () => playerSheet(), editplayer: b => playerSheet(D.P[b.dataset.p]),
+  approve: b => act(() => sb.rpc("review_member", { p_user: b.dataset.u, p_approve: true, p_player: $("link-" + b.dataset.u).value || null }), "Approved", b),
+  block: b => act(() => sb.rpc("review_member", { p_user: b.dataset.u, p_approve: false, p_player: null }), "Declined", b),
+  member: b => {
+    const p = D.profiles.find(x => x.user_id === b.dataset.u), who = esc(p.player_id ? name(p.player_id) : p.email);
+    openSheet(`<div class="form"><h2 style="margin:0">${who}</h2><p class="muted">${esc(p.email)}</p><button id="m-org">${p.is_organiser ? "Remove organiser role" : "Make organiser"}</button><button class="warn" id="m-rm">Remove access</button>${closeBtn}</div>`);
+    $("m-org").onclick = () => p.is_organiser ? (sheet.close(), act(() => sb.rpc("set_organiser", { p_user: p.user_id, p_on: false }), "Role removed"))
+      : confirmSheet(`Make ${who} an organiser?`, "They can approve members, see emails, change ratings and redraw teams.", "Make organiser", () => act(() => sb.rpc("set_organiser", { p_user: p.user_id, p_on: true }), "Now an organiser"));
+    $("m-rm").onclick = () => confirmSheet(`Remove access for ${who}?`, "They can no longer open the app. Their results stay. You can approve them again later.", "Remove access", () => act(() => sb.rpc("review_member", { p_user: p.user_id, p_approve: false, p_player: null }), "Access removed"));
+  },
+  shuffle: () => { shuffleDraw(); render(); },
+  swap: b => {
+    const id = b.dataset.p;
+    if (!draw.sel) draw.sel = id;
+    else if (draw.sel === id) draw.sel = null;
+    else { const a = draw.sel; draw.teams = draw.teams.map(t => t.map(x => x === a ? id : x === id ? a : x)); draw.sel = null; plan(); }
+    render();
+  },
+  publish: b => {
+    const s = D.S[draw.id], scored = matchesOf(s).some(m => m.sa != null);
+    const go = async replace => {
+      const d = draw, ko = knock(), teams = d.teams.map((players, i) => ({ name: L.NAMES[i], color: L.COLORS[i], players }));
+      if (await act(() => sb.rpc("save_draw", { p_session: d.id, p_teams: teams, p_matches: d.games, p_courts: d.courts, p_points: d.points, p_minutes: d.minutes, p_knockout: ko, p_replace: replace }), "Teams published", b)) { draw = null; location.hash = "night-" + d.id; }
+    };
+    scored ? confirmSheet("Erase tonight's scores?", "Publishing a new draw deletes every score entered so far. This can't be undone.", "Erase and publish", () => go(true)) : go(false);
+  },
+  finish: b => {
+    const left = matchesOf(D.S[b.dataset.s]).filter(m => m.sa == null).length;
+    confirmSheet("Finish the night?", left ? `${left} game${left > 1 ? "s have" : " has"} no score. Placings will use the scores entered so far.` : "Scores lock and the result goes into everyone's history.", "Finish night", () => act(() => sb.rpc("set_night_status", { p_session: b.dataset.s, p_status: "done" }), "Night finished"));
+  },
+  reopen: b => act(() => sb.rpc("set_night_status", { p_session: b.dataset.s, p_status: "live" }), "Reopened. Finish it again when scores are right.", b),
+  undraw: b => act(() => sb.rpc("set_night_status", { p_session: b.dataset.s, p_status: "open" }), "Draw cancelled", b),
+  results: b => { const s = D.S[b.dataset.s]; copySheet("Results for WhatsApp", L.resultsText(s, matchesOf(s), D.players, name, day(s.starts_at))); },
+  invite: b => { const s = D.S[b.dataset.s], n = D.players.filter(p => att(s, p.id) === "in").map(p => p.name);
+    copySheet("WhatsApp reminder", `*${s.name.toUpperCase()}* 🏸\n${day(s.starts_at)}, ${clockTime(s.starts_at)}${s.venue ? " at " + s.venue : ""}\n\n${n.length ? `In so far (${n.length}): ${n.join(", ")}\n\n` : ""}Are you in? Reply here:\n${appUrl()}`); },
+  sharelink: () => copySheet("App link for WhatsApp", `Shuttle Night now has an app. Say if you're in, see the teams, enter scores and check your record.\n\nSign up with the name we all know you by, and I'll approve you:\n${appUrl()}`),
+  copy: async () => { const t = $("txt"); try { await navigator.clipboard.writeText(t.value); toast("Copied"); } catch (e) { t.focus(); t.select(); toast("Press copy on the selected text"); } }
+};
+document.addEventListener("click", e => {
+  const b = e.target.closest("[data-do]");
+  if (b && DO[b.dataset.do]) Promise.resolve(DO[b.dataset.do](b)).catch(x => toast(message(x)));
+});
+document.addEventListener("change", e => {
+  const d = e.target.dataset;
+  if (d.pick) { e.target.checked ? draw.pick.add(d.pick) : draw.pick.delete(d.pick); draw.teams = draw.games = null; render(); }
+  else if (d.set) { draw[d.set] = d.set === "ko" ? e.target.value : +e.target.value; plan(); render(); }
+});
+const FORMS = {
+  async auth() {
+    const v = id => $(id) ? $(id).value.trim() : "", email = v("a-email"), err = t => { $("a-err").textContent = t; };
+    if (!email) return err("Enter your email.");
+    if (authMode === "reset") { ok(await sb.auth.resetPasswordForEmail(email, { redirectTo: appUrl() })); return toast("If that email has an account, a reset link is on its way."); }
+    const password = $("a-pass").value;
+    if (authMode === "up") {
+      if (!v("a-name")) return err("Enter your name.");
+      if (password.length < 8) return err("Use at least 8 characters for the password.");
+      const d = ok(await sb.auth.signUp({ email, password, options: { data: { name: v("a-name") }, emailRedirectTo: appUrl() } }));
+      if (!d.session) { authMode = "in"; render(); toast("Check your email to confirm the account, then sign in."); }
+    } else ok(await sb.auth.signInWithPassword({ email, password }));
+  },
+  async password() {
+    const p = $("np").value;
+    if (p.length < 8) return toast("Use at least 8 characters.");
+    ok(await sb.auth.updateUser({ password: p })); recovering = false; if (sheet.open) sheet.close(); toast("Password changed"); refresh();
+  },
+  async score(f) {
+    const a = $("s-a").value, b = $("s-b").value, err = t => { $("s-err").textContent = t; };
+    if (a === "" || b === "") return err("Enter both scores.");
+    if (![a, b].every(x => /^\d{1,2}$/.test(x))) return err("Scores must be whole numbers from 0 to 99.");
+    if (+a === +b) return err("A game can't end level.");
+    const now = ok(await sb.from("matches").select("*").eq("id", f.dataset.m))[0];
+    if (now && `${now.sa}:${now.sb}` !== f.dataset.was && !f.dataset.sure) { f.dataset.sure = 1; return err(`Someone just saved ${now.sa == null ? "a change" : `${now.sa}-${now.sb}`} for this game. Save again to replace it.`); }
+    ok(await sb.rpc("set_score", { p_match: f.dataset.m, p_a: +a, p_b: +b }));
+    sheet.close(); toast("Score saved"); refresh();
+  },
+  async night(f) {
+    const row = { name: $("n-name").value.trim(), starts_at: new Date($("n-at").value).toISOString(), venue: $("n-venue").value.trim() };
+    ok(f.dataset.s ? await sb.from("sessions").update(row).eq("id", f.dataset.s) : await sb.from("sessions").insert(row));
+    sheet.close(); toast("Night saved"); location.hash = "night"; refresh();
+  },
+  async player(f) {
+    const row = { name: $("p-name").value.trim(), level: +$("p-level").value, active: $("p-active").checked };
+    const r = f.dataset.p ? await sb.from("players").update(row).eq("id", f.dataset.p) : await sb.from("players").insert(row);
+    if (r.error && r.error.code === "23505") return toast("There's already a player with that name.");
+    ok(r); sheet.close(); toast("Player saved"); refresh();
+  }
+};
+document.addEventListener("submit", async e => {
+  e.preventDefault();
+  const f = e.target, b = f.querySelector("button.go");
+  if (b.disabled) return;
+  b.disabled = true;
+  try { await FORMS[f.dataset.form](f); }
+  catch (x) { const t = message(x), el = f.querySelector(".err"); el ? el.textContent = t : toast(t); }
+  finally { b.disabled = false; }
+});
+
+/* ---------- start ---------- */
+sb.auth.onAuthStateChange((event, session) => {
+  if (event === "PASSWORD_RECOVERY") recovering = true;
+  const next = session ? session.user : null, changed = (next && next.id) !== (user && user.id);
+  user = next;
+  if (!user) { D = null; draw = null; lastRoute = ""; if (channel) { sb.removeChannel(channel); channel = null; } if (sheet.open) sheet.close(); render(); return; }
+  if (changed || event === "PASSWORD_RECOVERY") { D = null; render(); setTimeout(() => { listen(); refresh(); }, 0); }  // the library asks for no calls inside this callback
+});
+})();
