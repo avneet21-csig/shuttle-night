@@ -23,7 +23,7 @@ const sb = window.supabase.createClient(C.supabaseUrl, C.supabaseKey);
 /* ---------- state ---------- */
 let user = null, authMode = "in", authNote = "", recovering = false, notMe = false;
 let D = null;          // everything loaded from the database
-let draw = null;       // organiser's draw in progress, on this phone only
+let draw = null;       // draw in progress, on this phone only
 let channel = null, loading = null, stale = false, timer = null;
 
 const ok = r => { if (r.error) throw r.error; return r.data; };
@@ -96,13 +96,16 @@ async function act(fn, done, btn) {
 }
 
 /* ---------- helpers ---------- */
-const org = () => D.me.is_organiser;
 const owner = () => D.me.is_owner;
-const canMoney = () => org() || !!(D.P[D.me.player_id] || {}).treasurer;
+const mine = k => owner() || !!(D.me.name_confirmed_at && (D.P[D.me.player_id] || {})[k]);
+const canNights = () => mine("can_nights"), canDraws = () => mine("can_draws"), canMoney = () => mine("can_money");
+const PERMS = [["can_nights", "Can organise nights", "Adds, edits and deletes nights, and finishes or reopens them."],
+  ["can_draws", "Can organise draws", "Draws and publishes teams, adds players, edits ratings and corrects locked scores."],
+  ["can_money", "Can add amount owing", "Adds money owing, records payments and sees every balance."]];
 const entries = pid => D.money.filter(m => m.player_id === pid);
 const owes = pid => entries(pid).reduce((t, m) => t + (m.removed_at ? 0 : m.kind === "charge" ? m.cents : -m.cents), 0);   // above 0: owes; below 0: in credit
 const balance = c => c > 0 ? `owes ${dollars(c)}` : c < 0 ? `${dollars(-c)} in credit` : "all square";
-const payTo = () => D.players.filter(p => p.treasurer).map(p => p.name).join(" or ") || "the organiser";
+const payTo = () => D.players.filter(p => p.can_money).map(p => p.name).join(" or ") || "the group";
 const name = id => (D.P[id] || { name: "Former player" }).name;
 const lvl = id => (D.P[id] || { level: 3 }).level;
 const matchesOf = s => D.matches.filter(m => m.session_id === s.id);
@@ -176,8 +179,8 @@ function openNight(s) {
   <section><h2>${inn.length} in</h2><div class="names">${inn.map(p => `<span>${esc(p.name)}</span>`).join("") || `<p class="muted">Nobody yet.</p>`}</div></section>
   ${out.length ? `<section><h2>${out.length} out</h2><div class="names">${out.map(p => `<span class="out">${esc(p.name)}</span>`).join("")}</div></section>` : ""}
   ${none.length ? `<section><h2>${none.length} yet to reply</h2><div class="names">${none.map(p => `<span class="out">${esc(p.name)}</span>`).join("")}</div></section>` : ""}
-  ${org() ? `<section class="card"><h2 style="margin:0">Organiser</h2><div class="row"><a class="btn go" href="#draw-${s.id}">Draw teams</a>
-    <button data-do="invite" data-s="${s.id}">WhatsApp reminder</button><button data-do="editnight" data-s="${s.id}">Edit night</button></div></section>` : ""}`;
+  ${canNights() || canDraws() ? `<section class="card"><h2 style="margin:0">Organise</h2><div class="row">${canDraws() ? `<a class="btn go" href="#draw-${s.id}">Draw teams</a>` : ""}
+    <button data-do="invite" data-s="${s.id}">WhatsApp reminder</button>${canNights() ? `<button data-do="editnight" data-s="${s.id}">Edit night</button>` : ""}</div></section>` : ""}`;
 }
 function gameCard(s, m, title, next, la, lb) {
   const side = (t, score, won, label) => t == null ? `<span class="side muted"><span class="dot" style="background:var(--line)"></span>${label}<strong></strong></span>`
@@ -221,22 +224,22 @@ function nightView(s) {
   if (live) {
     h += cur != null ? now + table + `<section><h2>Other rounds</h2>${rest.join("")}</section>` + koSection : koSection + table + `<section><h2>Round robin</h2>${rest.join("")}</section>`;
   } else h += koSection + table + `<section><h2>Round robin</h2>${rest.join("")}</section>`;
-  h += `<section class="row"><button data-do="results" data-s="${s.id}">Results for WhatsApp</button>${org() ? live
-    ? `<button class="go" data-do="finish" data-s="${s.id}">Finish night</button>${done ? "" : `<button data-do="undraw" data-s="${s.id}">Cancel draw</button>`}<a class="btn" href="#draw-${s.id}">Redraw</a>`
-    : `<button data-do="reopen" data-s="${s.id}">Reopen to fix scores</button>` : ""}</section>`;
+  h += `<section class="row"><button data-do="results" data-s="${s.id}">Results for WhatsApp</button>${live
+    ? `${canNights() ? `<button class="go" data-do="finish" data-s="${s.id}">Finish night</button>` : ""}${canDraws() ? `${done ? "" : `<button data-do="undraw" data-s="${s.id}">Cancel draw</button>`}<a class="btn" href="#draw-${s.id}">Redraw</a>` : ""}`
+    : canNights() ? `<button data-do="reopen" data-s="${s.id}">Reopen to fix scores</button>` : ""}</section>`;
   return h;
 }
 function owingNote() {
   const c = D.me.player_id ? owes(D.me.player_id) : 0;
-  return c > 0 ? `<a class="owing" href="#me"><b>You owe ${dollars(c)}</b><span>${(D.P[D.me.player_id] || {}).treasurer ? "See what it's for" : `Pay ${esc(payTo())}. See what it's for`}</span></a>` : "";
+  return c > 0 ? `<a class="owing" href="#me"><b>You owe ${dollars(c)}</b><span>${(D.P[D.me.player_id] || {}).can_money ? "See what it's for" : `Pay ${esc(payTo())}. See what it's for`}</span></a>` : "";
 }
 const homeView = () => owingNote() + homeNight();
 function homeNight() {
   const ns = currentNights();
   if (!ns.length) {
     const last = D.sessions.find(s => s.status === "done");
-    return `<section class="court"><h1>No night booked</h1><p>${org() ? "Add the next one and everyone can reply." : "The organiser hasn't added the next one yet."}</p>
-      ${org() ? `<div class="row"><button data-do="newnight">Add a night</button></div>` : ""}</section>${last ? `<section><h2>Last time</h2>${nightList([last])}</section>` : ""}`;
+    return `<section class="court"><h1>No night booked</h1><p>${canNights() ? "Add the next one and everyone can reply." : "The next one hasn't been added yet."}</p>
+      ${canNights() ? `<div class="row"><button data-do="newnight">Add a night</button></div>` : ""}</section>${last ? `<section><h2>Last time</h2>${nightList([last])}</section>` : ""}`;
   }
   return nightView(ns[0]) + (ns.length > 1 ? `<section><h2>Also coming up</h2>${nightList(ns.slice(1))}</section>` : "");
 }
@@ -247,9 +250,9 @@ function playersView() {
   const act = D.players.filter(p => p.active).map(p => ({ ...p, t: totals(p.id) })).sort((a, b) => b.level - a.level || (b.t.p ? b.t.w / b.t.p : 0) - (a.t.p ? a.t.w / a.t.p : 0) || b.t.d - a.t.d);
   const off = D.players.filter(p => !p.active);
   const row = p => `<li><span class="lv" title="Rating">${p.level}</span><a class="grow" href="#player-${p.id}">${esc(p.name)}<small>${p.t.p ? `${p.t.w}-${p.t.l}, ${L.signed(p.t.d)}${p.t.titles ? `, ${p.t.titles} title${p.t.titles > 1 ? "s" : ""}` : ""}` : "No games yet"}</small></a>
-    ${org() ? `<button data-do="editplayer" data-p="${p.id}" aria-label="Edit ${esc(p.name)}">Edit</button>` : ""}</li>`;
+    ${canDraws() ? `<button data-do="editplayer" data-p="${p.id}" aria-label="Edit ${esc(p.name)}">Edit</button>` : ""}</li>`;
   return `<section><h1>Players</h1><p class="muted" style="margin-top:6px">Ratings: ${L.LEVELS.map((n, i) => `${i + 1} ${n}`).join(", ")}. The draw uses them to balance teams.</p></section>
-    ${org() ? `<div class="row"><button data-do="newplayer">Add player</button></div>` : ""}
+    ${canDraws() ? `<div class="row"><button data-do="newplayer">Add player</button></div>` : ""}
     <ul class="list">${act.map(row).join("")}</ul>${off.length ? `<section><h2>Not playing at the moment</h2><ul class="list">${off.map(p => row({ ...p, t: totals(p.id) })).join("")}</ul></section>` : ""}`;
 }
 function statsView(pid) {
@@ -269,7 +272,7 @@ const playerView = p => `<section class="row"><span class="lv">${p.level}</span>
 function meView() {
   const p = D.P[D.me.player_id];
   const c = p ? owes(p.id) : 0, es = p ? entries(p.id) : [];
-  const money = p ? `<section><h2>Money</h2><p style="margin-bottom:10px">${c > 0 ? `<b>You owe ${dollars(c)}.</b>${p.treasurer ? "" : ` Pay ${esc(payTo())}, who marks it as paid.`}` : c < 0 ? `You're ${dollars(-c)} in credit.` : "You don't owe anything."}</p>${es.length ? entryList(es) : ""}</section>` : "";
+  const money = p ? `<section><h2>Money</h2><p style="margin-bottom:10px">${c > 0 ? `<b>You owe ${dollars(c)}.</b>${p.can_money ? "" : ` Pay ${esc(payTo())}, who marks it as paid.`}` : c < 0 ? `You're ${dollars(-c)} in credit.` : "You don't owe anything."}</p>${es.length ? entryList(es) : ""}</section>` : "";
   return `${p ? playerView(p) + money : `<section><h1>${esc(D.me.email)}</h1><p class="muted">Your login isn't linked to a player. Ask the organiser.</p></section>`}
     <section class="card"><h2 style="margin:0">Account</h2><p class="muted">Signed in as ${esc(D.me.email)}</p><div class="row"><button data-do="password">Change password</button><button data-do="signout">Sign out</button></div></section>`;
 }
@@ -299,7 +302,7 @@ function chargeSheet(pid) {
 function chargeParts() {
   const who = [...sheet.querySelectorAll("[data-who]:checked")].map(x => x.dataset.who), c = cents($("c-amt").value), split = $("c-how") && $("c-how").value === "split";
   // everyone pays the person in charge, so their own share counts in the split but is not added as owing
-  const own = $("c-how") ? who.filter(id => D.P[id].treasurer) : [];
+  const own = $("c-how") ? who.filter(id => D.P[id].can_money) : [];
   return { who: who.filter(id => !own.includes(id)), own, each: split && who.length ? Math.ceil(c / who.length) : c };
 }
 function chargeSum() {
@@ -324,12 +327,16 @@ function manageView() {
   const review = p => { const g = guess(p.requested_name); return `<li style="flex-wrap:wrap"><span style="flex:1 1 100%;overflow-wrap:anywhere"><b>${esc(p.requested_name || "No name given")}</b><small>${esc(p.email)}</small></span>
     <select id="link-${p.user_id}" aria-label="Player for ${esc(p.email)}" style="flex:1 1 150px">${p.requested_name ? `<option value="">New player: ${esc(p.requested_name)}</option>` : ""}${freePlayers().map(x => `<option value="${x.id}"${x.id === g ? " selected" : ""}>${esc(x.name)}</option>`).join("")}</select>
     <button class="go" data-do="approve" data-u="${p.user_id}">Approve</button>${p.status === "pending" ? `<button class="warn" data-do="block" data-u="${p.user_id}">Decline</button>` : ""}</li>`; };
-  const tags = p => [p.is_owner ? "Owner" : p.is_organiser ? "Organiser" : "", (D.P[p.player_id] || {}).treasurer ? "Money" : ""].filter(Boolean).map(t => `<span class="tag">${t}</span>`).join(" ");
+  const tags = p => PERMS.filter(([k]) => p[k]).map(([k]) => `<span class="tag">${{ can_nights: "Nights", can_draws: "Draws", can_money: "Money" }[k]}</span>`).join(" ");
+  const login = id => mem.find(x => x.player_id === id), loose = mem.filter(x => !x.player_id);
+  const tools = `<section class="row">${canNights() ? `<button class="go" data-do="newnight">Add a night</button>` : ""}${canDraws() ? `<button data-do="newplayer">Add player</button>` : ""}${canMoney() ? `<a class="btn" href="#money">Money owing</a>` : ""}<button data-do="sharelink">App link for WhatsApp</button></section>`;
+  if (!owner()) return `<h1>Manage</h1>${tools}`;
   return `<h1>Manage</h1>
   <section><h2>Waiting for approval</h2>${pend.length ? `<p class="muted" style="margin-bottom:10px">Only approve people you recognise. Check the name and email before linking them to a player.</p><ul class="list">${pend.map(review).join("")}</ul>` : `<p class="muted">Nobody waiting. Send players the app link to sign up.</p>`}</section>
-  <section class="row"><button class="go" data-do="newnight">Add a night</button><button data-do="newplayer">Add player</button><button data-do="sharelink">App link for WhatsApp</button></section>
-  <section><h2>Money</h2><p class="muted" style="margin-bottom:10px">In charge: ${esc(D.players.filter(p => p.treasurer).map(p => p.name).join(", ") || "nobody yet")}. Organisers can also add money owing and see every balance.</p><div class="row"><a class="btn" href="#money">Open money</a>${owner() ? `<button data-do="treasurers">Change who's in charge</button>` : ""}</div></section>
-  <section><h2>Members${owner() ? " and roles" : ""}</h2>${owner() ? `<p class="muted" style="margin-bottom:10px">Only you can assign roles. Organisers can run everything else while you're away.</p><div class="row" style="margin-bottom:10px"><a class="btn" href="#activity">Activity log</a></div>` : ""}<ul class="list">${mem.map(p => `<li><span class="grow"><b>${esc(p.player_id ? name(p.player_id) : "No player linked")}</b> ${tags(p)}<small>${esc(p.email)}${p.player_id && !p.name_confirmed_at ? ". Name not confirmed yet" : ""}</small></span>${p.user_id === D.me.user_id || (!owner() && (p.is_organiser || p.is_owner)) ? "" : `<button data-do="member" data-u="${p.user_id}">Change</button>`}</li>`).join("")}</ul></section>
+  ${tools}
+  <section><h2>User permissions</h2><p class="muted" style="margin-bottom:10px">Everything is off until you turn it on. You can set this before someone signs up.</p><ul class="list">${D.players.filter(p => p.active || login(p.id)).map(p => { const u = login(p.id), own = u && u.is_owner; return `<li><span class="grow"><b>${esc(p.name)}</b> ${own ? `<span class="tag">Owner, everything on</span>` : tags(p)}<small>${u ? esc(u.email) + (u.name_confirmed_at ? "" : ". Name not confirmed yet") : "Not signed up yet"}</small></span>${own ? "" : `<button data-do="member" data-p="${p.id}" aria-label="Permissions for ${esc(p.name)}">Change</button>`}</li>`; }).join("")}
+    ${loose.map(u => `<li><span class="grow"><b>No player linked</b><small>${esc(u.email)}</small></span></li>`).join("")}</ul></section>
+  <section><a class="btn" href="#activity">Activity log</a></section>
   ${blk.length ? `<section><h2>Declined</h2><ul class="list">${blk.map(review).join("")}</ul></section>` : ""}`;
 }
 function activityView() {
@@ -457,13 +464,13 @@ function render() {
     else if (route === "history") { tab = "history"; const d = D.sessions.filter(s => s.status === "done"); h = `<h1>History</h1>${d.length ? nightList(d) : `<p class="muted">Finished nights appear here.</p>`}`; }
     else if (route.startsWith("night-") && D.S[id]) { tab = D.S[id].status === "done" ? "history" : "night"; h = nightView(D.S[id]); if (D.S[id].status !== "open" && !D.loaded.has(id)) later(); }
     else if (route === "me") { tab = "me"; h = meView(); }
-    else if ((route === "money" || route.startsWith("money-")) && canMoney()) { tab = org() ? "manage" : "money"; h = D.P[id] ? moneyPlayer(D.P[id]) : moneyView(); }
+    else if ((route === "money" || route.startsWith("money-")) && canMoney()) { tab = canNights() || canDraws() ? "manage" : "money"; h = D.P[id] ? moneyPlayer(D.P[id]) : moneyView(); }
     else if (route === "activity" && owner()) { tab = "manage"; h = activityView(); }
-    else if (route === "manage" && org()) { tab = "manage"; h = manageView(); }
-    else if (route.startsWith("draw-") && org() && D.S[id] && D.S[id].status !== "done") h = drawView(D.S[id]);
+    else if (route === "manage" && (canNights() || canDraws())) { tab = "manage"; h = manageView(); }
+    else if (route.startsWith("draw-") && canDraws() && D.S[id] && D.S[id].status !== "done") h = drawView(D.S[id]);
     else h = homeView();
     tabs.hidden = false;
-    tabs.innerHTML = [["night", "Night"], ["players", "Players"], ["history", "History"], ["me", "Me"], ...(org() ? [["manage", "Manage"]] : canMoney() ? [["money", "Money"]] : [])]
+    tabs.innerHTML = [["night", "Night"], ["players", "Players"], ["history", "History"], ["me", "Me"], ...(canNights() || canDraws() ? [["manage", "Manage"]] : canMoney() ? [["money", "Money"]] : [])]
       .map(([k, t]) => `<a href="#${k}"${k === tab ? ' aria-current="page"' : ""}>${t}${k === "manage" && pend ? `<b>${pend}</b>` : ""}</a>`).join("");
   }
   if (h !== lastHtml) {   // keep half-typed fields and focus when a live update arrives
@@ -501,18 +508,18 @@ const DO = {
   approve: b => act(() => sb.rpc("review_member", { p_user: b.dataset.u, p_approve: true, p_player: $("link-" + b.dataset.u).value || null }), "Approved", b),
   block: b => act(() => sb.rpc("review_member", { p_user: b.dataset.u, p_approve: false, p_player: null }), "Declined", b),
   member: b => {
-    const p = D.profiles.find(x => x.user_id === b.dataset.u), pl = D.P[p.player_id], who = esc(pl ? pl.name : p.email);
-    openSheet(`<form data-form="roles" data-u="${p.user_id}"><h2 style="margin:0">${who}</h2><p class="muted">${esc(p.email)}</p>
-      ${owner() ? `<label class="role"><input type="checkbox" id="r-org" ${p.is_organiser ? "checked" : ""}><span>Organiser<small>Approves people, adds nights, draws teams, changes ratings, finishes nights and sees all money.</small></span></label>
-      ${pl ? `<label class="role"><input type="checkbox" id="r-money" ${pl.treasurer ? "checked" : ""}><span>In charge of money<small>Adds money owing, marks payments and sees every balance.</small></span></label>` : ""}
-      <button class="go">Save roles</button>` : ""}
-      <div class="row"><button type="button" class="warn" id="m-rm">Remove access</button>${closeBtn}</div></form>`);
-    $("m-rm").onclick = () => confirmSheet(`Remove access for ${who}?`, "They can no longer open the app. Their results stay. You can approve them again later.", "Remove access", () => act(() => sb.rpc("review_member", { p_user: p.user_id, p_approve: false, p_player: null }), "Access removed"));
+    const p = D.P[b.dataset.p], u = D.profiles.find(x => x.player_id === p.id);
+    openSheet(`<form data-form="perms" data-p="${p.id}"><h2 style="margin:0">${esc(p.name)}</h2><p class="muted">${u ? esc(u.email) : "Not signed up yet. These start working once they join and you approve them."}</p>
+      ${PERMS.map(([k, t, d]) => `<label class="role"><input type="checkbox" id="r-${k}" ${p[k] ? "checked" : ""}><span>${t}<small>${d}</small></span></label>`).join("")}
+      <div class="row"><button class="go">Save</button>${closeBtn}${u ? `<button type="button" class="warn" id="m-rm">Remove access</button>` : ""}</div></form>`);
+    if (u) $("m-rm").onclick = () => confirmSheet(`Remove access for ${esc(p.name)}?`, "They can no longer open the app, and their permissions are turned off. Their results stay. You can approve them again later.", "Remove access", () => act(async () => {
+      ok(await sb.rpc("set_permissions", { p_player: p.id, p_nights: false, p_draws: false, p_money: false }));
+      return sb.rpc("review_member", { p_user: u.user_id, p_approve: false, p_player: null });
+    }, "Access removed"));
   },
   charge: b => chargeSheet(b.dataset.p), pay: b => paySheet(D.P[b.dataset.p]),
   rmmoney: b => { const m = D.money.find(x => x.id === b.dataset.id); confirmSheet("Remove this entry?", `${esc(m.note || m.kind)}, ${dollars(m.cents)}. It stops counting but stays listed as removed.`, "Remove entry", () => act(() => sb.rpc("remove_money", { p_id: m.id }), "Entry removed")); },
   chase: () => copySheet("WhatsApp reminder", `*MONEY OWING* 🏸\n\n${D.players.map(p => [p.name, owes(p.id)]).filter(x => x[1] > 0).sort((a, b) => b[1] - a[1]).map(x => `${x[0]}: ${dollars(x[1])}`).join("\n")}\n\nPlease pay ${payTo()}. See what it's for in the app:\n${appUrl()}`),
-  treasurers: () => openSheet(`<div class="form"><h2 style="margin:0">Who looks after money?</h2><p class="muted">They can add money owing, mark payments and see every balance.</p><fieldset>${D.players.filter(p => p.active).map(p => `<label class="tick"><input type="checkbox" data-treasurer="${p.id}" ${p.treasurer ? "checked" : ""}>${esc(p.name)}</label>`).join("")}</fieldset><button data-do="close">Done</button></div>`),
   shuffle: () => { shuffleDraw(); render(); },
   swap: b => {
     const id = b.dataset.p;
@@ -547,18 +554,15 @@ document.addEventListener("click", e => {
 });
 document.addEventListener("change", e => {
   const d = e.target.dataset;
-  if (d.treasurer) { const on = e.target.checked; act(() => sb.rpc("set_treasurer", { p_player: d.treasurer, p_on: on }), `${name(d.treasurer)} ${on ? "now looks after" : "no longer looks after"} money`).then(good => { if (!good) e.target.checked = !on; }); }
-  else if (d.who || e.target.id === "c-how") chargeSum();
+  if (d.who || e.target.id === "c-how") chargeSum();
   else if (d.pick) { e.target.checked ? draw.pick.add(d.pick) : draw.pick.delete(d.pick); draw.teams = draw.games = null; render(); }
   else if (d.set) { draw[d.set] = d.set === "ko" ? e.target.value : +e.target.value; plan(); render(); }
 });
 document.addEventListener("input", e => { if (e.target.id === "c-amt") chargeSum(); const x = sheet.open && sheet.querySelector(".err"); if (x) x.textContent = ""; });
 const FORMS = {
-  async roles(f) {
-    const p = D.profiles.find(x => x.user_id === f.dataset.u), pl = D.P[p.player_id], o = $("r-org").checked, m = $("r-money");
-    if (o !== p.is_organiser) ok(await sb.rpc("set_organiser", { p_user: p.user_id, p_on: o }));
-    if (pl && m && m.checked !== pl.treasurer) ok(await sb.rpc("set_treasurer", { p_player: pl.id, p_on: m.checked }));
-    sheet.close(); toast("Roles saved"); refresh();
+  async perms(f) {
+    ok(await sb.rpc("set_permissions", { p_player: f.dataset.p, p_nights: $("r-can_nights").checked, p_draws: $("r-can_draws").checked, p_money: $("r-can_money").checked }));
+    sheet.close(); toast("Permissions saved"); refresh();
   },
   async charge() {
     const { who, each } = chargeParts();
