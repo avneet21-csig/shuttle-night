@@ -4,7 +4,7 @@
 const COLORS = ["#1d6b52", "#d2632b", "#3b62b8", "#b0368a", "#8a7a12", "#5a4fb0", "#17838f", "#a3412a"];
 const NAMES = ["Smash", "Drop Shot", "Clear", "Net Kill", "Drive", "Lob", "Flick", "Block"];
 const LEVELS = ["Beginner", "Social", "Solid", "Strong", "Advanced"];
-const MIN = 5, MAX = 16;
+const MIN = 5, MAX = 16, MAXLAPS = 6;
 
 function shuffle(a) {
   a = a.slice();
@@ -84,6 +84,17 @@ function schedule(teams, courts, laps) {
   });
   return out;
 }
+// Rounds the knockouts need. They go one at a time on a single court, or when the wildcard partner has to come from the other semi.
+function koRounds(ko, T, courts, odd) {
+  if (ko === "none") return 0;
+  if (ko === "final") return 1;
+  return courts === 1 || (odd && T === 4) ? 4 : 2;
+}
+// Most times every pair can play every other pair inside the booking, at least once.
+function fitLaps(T, courts, odd, ko, minutes, duration) {
+  const perLap = T * (T - 1) / 2, spare = Math.floor(duration / minutes) - koRounds(ko, T, courts, odd);
+  return Math.max(1, Math.min(MAXLAPS, Math.floor(spare * perRound(T, courts, odd) / perLap)));
+}
 const defaultLaps = T => T <= 4 ? 3 : T === 5 ? 2 : 1;
 const countRounds = ms => new Set(ms.map(m => m.round)).size;
 
@@ -137,6 +148,6 @@ function resultsText(s, matches, players, name, when) {
   return out.join("\n");
 }
 
-const api = { COLORS, NAMES, LEVELS, MIN, MAX, pairKey, average, drawTeams, schedule, perRound, defaultLaps, countRounds, standings, signed, resultsText };
+const api = { COLORS, NAMES, LEVELS, MIN, MAX, pairKey, average, drawTeams, schedule, perRound, koRounds, fitLaps, MAXLAPS, defaultLaps, countRounds, standings, signed, resultsText };
 if (typeof module !== "undefined") module.exports = api; else root.Logic = api;
 })(this);
