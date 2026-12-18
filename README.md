@@ -6,14 +6,14 @@ Plain HTML, CSS and JavaScript on GitHub Pages. Supabase handles logins and data
 
 ## Who can do what
 
-| | Signed out | Waiting for approval | Player | Organiser |
+| | Signed out | Waiting for approval | Player | Permission needed |
 |---|---|---|---|---|
-| See nights, scores, ratings | No | No | Yes | Yes |
-| Set own attendance, enter scores | No | No | Yes | Yes |
-| See emails, approve members | No | No | No | Yes |
-| Draw teams, change ratings, finish a night | No | No | No | Yes |
-| See own money owing | No | No | Yes | Yes |
-| See and add money for everyone | No | No | Only if in charge of money | Yes |
+| See nights, scores, ratings, own money owing | No | No | Yes | |
+| Set own attendance, enter scores | No | No | Yes | |
+| Add, edit, finish and reopen nights | No | No | No | Can organise nights |
+| Draw teams, add players, edit ratings | No | No | No | Can organise draws |
+| Add money owing, see every balance | No | No | No | Can add amount owing |
+| Approve people, set permissions, read the activity log | No | No | No | Owner only |
 
 The database enforces these rules (`supabase/schema.sql`), not just the screens.
 
@@ -26,24 +26,24 @@ The database enforces these rules (`supabase/schema.sql`), not just the screens.
 5. Sign up in the app, then run this in SQL Editor with your email and player name:
 
    ```sql
-   select private.make_organiser('you@example.com', 'Your player name');
+   select private.make_owner('you@example.com', 'Your player name');
    ```
 
-## Roles
+## Permissions
 
-The owner is the account set up with `private.make_organiser`. Only the owner assigns roles (Manage > Members and roles) and reads the activity log. Organisers run everything else, so one can cover while the owner is away, but they can't change the owner or another organiser.
+The owner is the account set up with `private.make_owner`, and can do everything. In Manage > User permissions the owner turns the three permissions on or off for each player. All are off by default, and they can be set before the player signs up.
 
 ## How a player joins
 
 1. They sign up with their name, email and a password, and open the link emailed to them.
-2. An organiser approves them in Manage and links them to a player.
-3. At first sign-in the app asks "Are you Jay?". They confirm, or say no and send the right name back to the organiser.
+2. The owner approves them in Manage and links them to a player.
+3. At first sign-in the app asks "Are you Jay?". They confirm, or say no and send the right name back to the owner.
 
 They can't reply or enter scores until their name is confirmed.
 
 ## Password resets
 
-Without an email sender, reset a login by deleting it in Supabase (Authentication > Users). The player signs up again and an organiser links them to the same player. Their history is kept.
+Without an email sender, reset a login by deleting it in Supabase (Authentication > Users). The player signs up again and the owner links them to the same player. Their history is kept.
 
 For self-service resets, once the SMTP sender works, set `emailResets: true` in `config.js`.
 
