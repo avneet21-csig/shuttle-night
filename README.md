@@ -10,8 +10,9 @@ Plain HTML, CSS and JavaScript on GitHub Pages. Supabase handles logins and data
 |---|---|---|---|---|
 | See nights, scores, ratings, own money owing | No | No | Yes | |
 | Set own attendance, enter scores | No | No | Yes | |
-| Add, edit, finish and reopen nights | No | No | No | Can organise nights |
-| Draw teams, add players, edit ratings | No | No | No | Can organise draws |
+| Add, edit, finish and reopen nights, mark anyone in | No | No | No | Can organise nights |
+| Draw teams, choose wildcards, add players, edit ratings | No | No | No | Can organise draws |
+| Add an external player to a night | No | No | No | Nights or draws |
 | Add money owing, see every balance | No | No | No | Can add amount owing |
 | Approve people, set permissions, read the activity log | No | No | No | Owner only |
 
