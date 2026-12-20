@@ -100,3 +100,6 @@ legend{font-weight:600;font-size:.92rem;padding:0 4px}
 .tag{background:var(--soft);color:var(--green);border-radius:6px;padding:2px 8px;font-size:.82rem;font-weight:600}
 .role{display:flex;gap:12px;align-items:flex-start;font-size:1rem}.role small{display:block;font-weight:400;color:var(--mute);font-size:.88rem}
 .list li.dayrow{min-height:0;padding:8px 14px;background:var(--bg);font-weight:600;font-size:.88rem;color:var(--mute)}
+.names small{color:var(--mute);font-size:.8rem}
+.ticks{display:contents}
+.tick small{display:block;color:var(--mute);font-size:.8rem;line-height:1.1}
