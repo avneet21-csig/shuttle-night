@@ -171,15 +171,17 @@ function confirmNameView() {
 
 /* ---------- night ---------- */
 function openNight(s) {
+  const added = p => { const a = D.attendance.find(x => x.session_id === s.id && x.player_id === p.id); return `${esc(p.name)}${p.is_guest ? " <small>external</small>" : a && a.set_by ? " <small>marked in</small>" : ""}`; };
   const mine = D.me.player_id && att(s, D.me.player_id), inn = [], out = [], none = [];
   D.players.forEach(p => { const a = att(s, p.id); (a === "in" ? inn : a === "out" ? out : p.active ? none : []).push(p); });
   return `<section class="court"><h1>${esc(s.name)}</h1><p>${day(s.starts_at, { weekday: "long", day: "numeric", month: "long" })}, ${clockTime(s.starts_at)} to ${clockTime(addMin(s.starts_at, s.duration))}${s.venue ? " at " + esc(s.venue) : ""}</p>
     ${D.me.player_id ? `<div class="row"><button data-do="att" data-s="${s.id}" data-v="in" aria-pressed="${mine === "in"}">I'm in</button>
     <button data-do="att" data-s="${s.id}" data-v="out" aria-pressed="${mine === "out"}">I'm out</button></div>` : ""}</section>
-  <section><h2>${inn.length} in</h2><div class="names">${inn.map(p => `<span>${esc(p.name)}</span>`).join("") || `<p class="muted">Nobody yet.</p>`}</div></section>
+  <section><h2>${inn.length} in</h2><div class="names">${inn.map(p => `<span>${added(p)}</span>`).join("") || `<p class="muted">Nobody yet.</p>`}</div></section>
   ${out.length ? `<section><h2>${out.length} out</h2><div class="names">${out.map(p => `<span class="out">${esc(p.name)}</span>`).join("")}</div></section>` : ""}
   ${none.length ? `<section><h2>${none.length} yet to reply</h2><div class="names">${none.map(p => `<span class="out">${esc(p.name)}</span>`).join("")}</div></section>` : ""}
   ${canNights() || canDraws() ? `<section class="card"><h2 style="margin:0">Organise</h2><div class="row">${canDraws() ? `<a class="btn go" href="#draw-${s.id}">Draw teams</a>` : ""}
+    ${canNights() ? `<button data-do="whosin" data-s="${s.id}">Mark players in</button>` : ""}<button data-do="guest" data-s="${s.id}">Add external player</button>
     <button data-do="invite" data-s="${s.id}">WhatsApp reminder</button>${canNights() ? `<button data-do="editnight" data-s="${s.id}">Edit night</button>` : ""}</div></section>` : ""}`;
 }
 function gameCard(s, m, title, next, la, lb) {
@@ -224,6 +226,11 @@ function nightView(s) {
   if (live) {
     h += cur != null ? now + table + `<section><h2>Other rounds</h2>${rest.join("")}</section>` + koSection : koSection + table + `<section><h2>Round robin</h2>${rest.join("")}</section>`;
   } else h += koSection + table + `<section><h2>Round robin</h2>${rest.join("")}</section>`;
+  if (canNights() || canDraws() || canMoney()) {
+    const inn = D.players.filter(p => att(s, p.id) === "in"), playing = new Set(s.teams.flatMap(t => t.players));
+    h += `<section><h2>${inn.length} counted as in</h2><div class="names">${inn.map(p => `<span>${esc(p.name)}${p.is_guest ? " <small>external</small>" : playing.has(p.id) ? "" : " <small>not in a team</small>"}</span>`).join("")}</div>
+      <div class="row" style="margin-top:10px">${canNights() ? `<button data-do="whosin" data-s="${s.id}">Change who was in</button>` : ""}${canNights() || canDraws() ? `<button data-do="guest" data-s="${s.id}">Add external player</button>` : ""}</div></section>`;
+  }
   h += `<section class="row"><button data-do="results" data-s="${s.id}">Results for WhatsApp</button>${live
     ? `${canNights() ? `<button class="go" data-do="finish" data-s="${s.id}">Finish night</button>` : ""}${canDraws() ? `${done ? "" : `<button data-do="undraw" data-s="${s.id}">Cancel draw</button>`}<a class="btn" href="#draw-${s.id}">Redraw</a>` : ""}`
     : canNights() ? `<button data-do="reopen" data-s="${s.id}">Reopen to fix scores</button>` : ""}</section>`;
@@ -248,12 +255,12 @@ const nightList = ss => `<ul class="list">${ss.map(s => `<li><a class="grow" hre
 /* ---------- players ---------- */
 function playersView() {
   const act = D.players.filter(p => p.active).map(p => ({ ...p, t: totals(p.id) })).sort((a, b) => b.level - a.level || (b.t.p ? b.t.w / b.t.p : 0) - (a.t.p ? a.t.w / a.t.p : 0) || b.t.d - a.t.d);
-  const off = D.players.filter(p => !p.active);
+  const off = D.players.filter(p => !p.active && !p.is_guest), ext = D.players.filter(p => p.is_guest);
   const row = p => `<li><span class="lv" title="Rating">${p.level}</span><a class="grow" href="#player-${p.id}">${esc(p.name)}<small>${p.t.p ? `${p.t.w}-${p.t.l}, ${L.signed(p.t.d)}${p.t.titles ? `, ${p.t.titles} title${p.t.titles > 1 ? "s" : ""}` : ""}` : "No games yet"}</small></a>
     ${canDraws() ? `<button data-do="editplayer" data-p="${p.id}" aria-label="Edit ${esc(p.name)}">Edit</button>` : ""}</li>`;
   return `<section><h1>Players</h1><p class="muted" style="margin-top:6px">Ratings: ${L.LEVELS.map((n, i) => `${i + 1} ${n}`).join(", ")}. The draw uses them to balance teams.</p></section>
     ${canDraws() ? `<div class="row"><button data-do="newplayer">Add player</button></div>` : ""}
-    <ul class="list">${act.map(row).join("")}</ul>${off.length ? `<section><h2>Not playing at the moment</h2><ul class="list">${off.map(p => row({ ...p, t: totals(p.id) })).join("")}</ul></section>` : ""}`;
+    <ul class="list">${act.filter(p => !p.is_guest).map(row).join("")}</ul>${ext.length ? `<section><h2>External players</h2><p class="muted" style="margin-bottom:10px">Added for a night. They aren't asked to reply each week.</p><ul class="list">${ext.map(p => row({ ...p, t: totals(p.id) })).join("")}</ul></section>` : ""}${off.length ? `<section><h2>Not playing at the moment</h2><ul class="list">${off.map(p => row({ ...p, t: totals(p.id) })).join("")}</ul></section>` : ""}`;
 }
 function statsView(pid) {
   const t = totals(pid), part = {};
@@ -290,14 +297,23 @@ function moneyView() {
 const moneyPlayer = p => `<section><h1>${esc(p.name)} ${balance(owes(p.id))}</h1></section><div class="row"><button class="go" data-do="pay" data-p="${p.id}">Record a payment</button><button data-do="charge" data-p="${p.id}">Add money owing</button><a class="btn" href="#money">All players</a></div>
   ${entries(p.id).length ? `<section><h2>Entries</h2>${entryList(entries(p.id), true)}</section>` : `<p class="muted">No entries yet.</p>`}`;
 function chargeSheet(pid) {
-  const last = D.sessions.find(s => s.status !== "open"), was = new Set(pid ? [pid] : last ? last.teams.flatMap(t => t.players) : []);
+  // newest night that has started, else the next one
+  const ns = D.sessions.filter(s => D.attendance.some(a => a.session_id === s.id && a.status === "in")), first = ns.find(s => s.status !== "open") || ns[0];
   openSheet(`<form data-form="charge" novalidate><h2 style="margin:0">Add money owing</h2>
-    <label>What for<input id="c-note" maxlength="80" value="${esc(last ? `Court hire, ${day(last.starts_at, { day: "numeric", month: "short" })}` : "Court hire")}"></label>
+    ${pid || !ns.length ? "" : `<label>Night<select id="c-night">${ns.map(s => `<option value="${s.id}"${s === first ? " selected" : ""}>${day(s.starts_at)}, ${esc(s.name)}</option>`).join("")}</select></label>`}
+    <label>What for<input id="c-note" maxlength="80" value="${esc(pid && first ? `Court hire, ${day(first.starts_at, { day: "numeric", month: "short" })}` : "Court hire")}"></label>
     <label>Amount<input id="c-amt" inputmode="decimal" placeholder="0.00" autocomplete="off"></label>
     ${pid ? "" : `<label>The amount is<select id="c-how"><option value="each">for each player</option><option value="split">a total to split evenly</option></select></label>`}
-    <fieldset><legend>Who owes it${pid || !last ? "" : ` (ticked: played ${day(last.starts_at, { day: "numeric", month: "short" })})`}</legend>${D.players.filter(p => p.active || was.has(p.id)).map(p => `<label class="tick"><input type="checkbox" data-who="${p.id}" ${was.has(p.id) ? "checked" : ""}>${esc(p.name)}</label>`).join("")}</fieldset>
+    <fieldset><legend>Who owes it</legend><div id="c-who" class="ticks">${pid ? whoTicks(new Set([pid])) : whoTicks(new Set())}</div></fieldset>
     <p id="c-sum" class="muted" role="status"></p><p class="err" role="alert"></p><div class="row"><button class="go">Add</button>${closeBtn}</div></form>`);
+  if ($("c-night")) chargeNight();
   chargeSum();
+}
+const whoTicks = on => D.players.filter(p => p.active || on.has(p.id)).map(p => `<label class="tick"><input type="checkbox" data-who="${p.id}" ${on.has(p.id) ? "checked" : ""}><span>${esc(p.name)}${p.is_guest ? "<small>external</small>" : ""}</span></label>`).join("");
+function chargeNight() {   // tick everyone counted as in on that night, and date the note unless it was rewritten
+  const s = D.S[$("c-night").value];
+  $("c-who").innerHTML = whoTicks(new Set(D.attendance.filter(a => a.session_id === s.id && a.status === "in").map(a => a.player_id)));
+  if (/^Court hire(, \d+ \w+)?$/.test($("c-note").value)) $("c-note").value = `Court hire, ${day(s.starts_at, { day: "numeric", month: "short" })}`;
 }
 function chargeParts() {
   const who = [...sheet.querySelectorAll("[data-who]:checked")].map(x => x.dataset.who), c = cents($("c-amt").value), split = $("c-how") && $("c-how").value === "split";
@@ -372,7 +388,7 @@ function drawView(s) {
   const n = draw.pick.size, T = Math.ceil(n / 2), can = n >= L.MIN && n <= L.MAX;
   const opt = (id, label, v, os) => `<label>${label}<select id="${id}" data-set="${id.slice(2)}">${os.map(([x, t]) => `<option value="${x}"${String(x) === String(v) ? " selected" : ""}>${t}</option>`).join("")}</select></label>`;
   let h = `<section><h1>Draw teams</h1><p class="muted" style="margin-top:6px">${esc(s.name)}, ${day(s.starts_at)}</p></section>
-  <section><h2>${n} playing</h2><ul class="list">${D.players.filter(p => p.active || draw.pick.has(p.id)).sort((a, b) => draw.pick.has(b.id) - draw.pick.has(a.id) || b.level - a.level).map(p => `<li><label class="grow" style="display:flex;gap:12px;align-items:center;font-size:1rem"><input type="checkbox" id="pk-${p.id}" data-pick="${p.id}" ${draw.pick.has(p.id) ? "checked" : ""}>${esc(p.name)}</label>${att(s, p.id) === "out" ? `<span class="muted">said out</span>` : ""}<span class="lv">${p.level}</span></li>`).join("")}</ul></section>
+  <section><h2>${n} playing</h2><div class="row" style="margin-bottom:10px"><button data-do="guest" data-s="${s.id}">Add external player</button></div><ul class="list">${D.players.filter(p => p.active || draw.pick.has(p.id) || att(s, p.id) === "in").sort((a, b) => draw.pick.has(b.id) - draw.pick.has(a.id) || b.level - a.level).map(p => `<li><label class="grow" style="display:flex;gap:12px;align-items:center;font-size:1rem"><input type="checkbox" id="pk-${p.id}" data-pick="${p.id}" ${draw.pick.has(p.id) ? "checked" : ""}>${esc(p.name)}${p.is_guest ? `<span class="tag">External</span>` : ""}</label>${att(s, p.id) === "out" ? `<span class="muted">said out</span>` : ""}<span class="lv">${p.level}</span></li>`).join("")}</ul></section>
   <section class="card"><h2 style="margin:0">Format</h2><div class="grid2">${opt("d-duration", "Night length", draw.duration, lengthOptions(draw.duration))}${opt("d-courts", "Courts", draw.courts, [[1, 1], [2, 2], [3, 3], [4, 4]])}${opt("d-points", "Games to", draw.points, [[11, 11], [15, 15], [21, 21]])}
     ${opt("d-laps", "Each pair plays the others", draw.laps, [[0, can ? `Fill the time (${times(draw.teams && !draw.laps ? draw.used : autoLaps())})` : "Fill the time"], ...[1, 2, 3, 4, 5, 6].map(x => [x, times(x)[0].toUpperCase() + times(x).slice(1)])])}${opt("d-minutes", "Minutes per round", draw.minutes, [...new Set([5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 18, 20, draw.minutes])].sort((a, b) => a - b).map(x => [x, x + " min"]))}
     ${opt("d-ko", "Knockouts", knock(), [...(T >= 4 ? [["semis", "Semis, final"]] : []), ["final", "Final only"], ["none", "None, table decides"]])}</div>
@@ -398,8 +414,33 @@ function openSheet(html) { sheet.innerHTML = html; if (!sheet.open) sheet.showMo
 const closeBtn = `<button type="button" data-do="close">Cancel</button>`;
 function scoreSheet(m) {
   const s = D.S[m.session_id], r = (t, id, v) => `<label class="score"><span>${lineup(s, t, m.wildcard)}</span><input id="${id}" type="number" inputmode="numeric" min="0" max="99" value="${v == null ? "" : v}" aria-label="Score"></label>`;
+  const solo = [m.team_a, m.team_b].some(t => s.teams[t].players.length === 1);
   openSheet(`<form data-form="score" data-m="${m.id}" data-was="${m.sa}:${m.sb}" novalidate><h2 style="margin:0">Enter score</h2>${r(m.team_a, "s-a", m.sa)}${r(m.team_b, "s-b", m.sb)}<p class="err" id="s-err" role="alert"></p>
-    <div class="row"><button class="go">Save score</button>${closeBtn}${m.sa != null ? `<button type="button" class="warn" data-do="clearscore" data-m="${m.id}">Clear</button>` : ""}</div></form>`);
+    <div class="row"><button class="go">Save score</button>${closeBtn}${m.sa != null ? `<button type="button" class="warn" data-do="clearscore" data-m="${m.id}">Clear</button>` : ""}</div>${solo && canDraws() ? `<button type="button" data-do="wild" data-m="${m.id}">Change wildcard player</button>` : ""}</form>`);
+}
+function wildSheet(m, pick) {
+  const s = D.S[m.session_id], inMatch = new Set([m.team_a, m.team_b].flatMap(t => s.teams[t].players));
+  const busy = new Set(m.stage === "rr" ? matchesOf(s).filter(x => x.stage === "rr" && x.round === m.round && x.id !== m.id).flatMap(x => s.teams[x.team_a].players.concat(s.teams[x.team_b].players)) : []);
+  const free = D.players.filter(p => !inMatch.has(p.id) && !busy.has(p.id) && (p.active || p.is_guest || att(s, p.id) === "in")), team = new Set(s.teams.flatMap(t => t.players));
+  const group = (label, ps) => ps.length ? `<optgroup label="${label}">${ps.map(p => `<option value="${p.id}"${p.id === (pick || m.wildcard) ? " selected" : ""}>${esc(p.name)} (${p.level})</option>`).join("")}</optgroup>` : "";
+  openSheet(`<form data-form="wild" data-m="${m.id}"><h2 style="margin:0">Wildcard player</h2><p class="muted">Partners ${esc(s.teams[[m.team_a, m.team_b].find(t => s.teams[t].players.length === 1)].players.map(name).join(""))}.</p>
+    <label>Who plays<select id="w-who">${group("External players", free.filter(p => p.is_guest))}${group(m.stage === "rr" ? "Resting this round" : "In another team", free.filter(p => !p.is_guest && team.has(p.id)))}${group("Not in a team tonight", free.filter(p => !p.is_guest && !team.has(p.id)))}</select></label>
+    <label class="role"><input type="checkbox" id="w-rest" ${pick ? "checked" : ""}><span>Every game left tonight<small>Including the knockouts. Games where they're already on court keep their current wildcard.</small></span></label>
+    <p class="err" role="alert"></p><div class="row"><button class="go">Save wildcard</button>${closeBtn}<button type="button" data-do="guest" data-s="${s.id}" data-m="${m.id}">Add external player</button></div></form>`);
+}
+function guestSheet(sid, mid) {
+  const s = D.S[sid], past = D.players.filter(p => p.is_guest && att(s, p.id) !== "in");
+  openSheet(`<form data-form="guest" data-s="${sid}" data-m="${mid || ""}" novalidate><h2 style="margin:0">Add external player</h2><p class="muted">For ${esc(s.name)}. They count as in, can be drawn into a team or used as the wildcard, and can be charged.</p>
+    <label>Name<input id="g-name" maxlength="40" list="g-past" autocomplete="off"></label><datalist id="g-past">${past.map(p => `<option value="${esc(p.name)}">`).join("")}</datalist>
+    <label>Rating<select id="g-level">${L.LEVELS.map((n, i) => `<option value="${i + 1}"${i === 2 ? " selected" : ""}>${i + 1} ${n}</option>`).join("")}</select></label>
+    <p class="err" role="alert"></p><div class="row"><button class="go">Add player</button>${closeBtn}</div></form>`);
+}
+// Attendance set by an organiser. Each tick saves straight away.
+function whosInSheet(s) {
+  const team = new Set(s.teams.flatMap(t => t.players)), ps = D.players.filter(p => p.active || att(s, p.id) || team.has(p.id));
+  openSheet(`<div class="form"><h2 style="margin:0">Who's in</h2><p class="muted">Tick anyone who is coming, even if they haven't replied. Ticked players go into the draw and the money list.</p>
+    <fieldset>${ps.map(p => `<label class="tick"><input type="checkbox" data-in="${p.id}" data-s="${s.id}" ${att(s, p.id) === "in" ? "checked" : ""} ${team.has(p.id) ? "disabled" : ""}><span>${esc(p.name)}${att(s, p.id) === "out" ? "<small>said out</small>" : p.is_guest ? "<small>external</small>" : ""}</span></label>`).join("")}</fieldset>
+    ${team.size ? `<p class="muted">Players in a team always count as in.</p>` : ""}<div class="row"><button class="go" data-do="close">Done</button></div></div>`);
 }
 function nextNight() {   // same weekday as the last night, at least tomorrow
   const last = D.sessions[0], d = new Date(), want = last ? new Date(last.starts_at).getDay() : 2;
@@ -420,6 +461,7 @@ function playerSheet(p) {
   openSheet(`<form data-form="player" data-p="${p ? p.id : ""}"><h2 style="margin:0">${p ? "Edit player" : "Add player"}</h2><label>Name<input id="p-name" maxlength="40" required value="${esc(p ? p.name : "")}"></label>
     <label>Rating<select id="p-level">${L.LEVELS.map((n, i) => `<option value="${i + 1}"${(p ? p.level : 3) === i + 1 ? " selected" : ""}>${i + 1} ${n}</option>`).join("")}</select></label>
     <label style="display:flex;gap:10px;align-items:center"><input type="checkbox" id="p-active" ${!p || p.active ? "checked" : ""}>Playing at the moment</label>
+    <label style="display:flex;gap:10px;align-items:center"><input type="checkbox" id="p-guest" ${p && p.is_guest ? "checked" : ""}>External player, only here for some nights</label>
     <div class="row"><button class="go">Save player</button>${closeBtn}</div></form>`);
 }
 function confirmSheet(title, text, yes, fn) {
@@ -517,6 +559,7 @@ const DO = {
       return sb.rpc("review_member", { p_user: u.user_id, p_approve: false, p_player: null });
     }, "Access removed"));
   },
+  whosin: b => whosInSheet(D.S[b.dataset.s]), guest: b => guestSheet(b.dataset.s, b.dataset.m), wild: b => wildSheet(D.matches.find(m => m.id === b.dataset.m)),
   charge: b => chargeSheet(b.dataset.p), pay: b => paySheet(D.P[b.dataset.p]),
   rmmoney: b => { const m = D.money.find(x => x.id === b.dataset.id); confirmSheet("Remove this entry?", `${esc(m.note || m.kind)}, ${dollars(m.cents)}. It stops counting but stays listed as removed.`, "Remove entry", () => act(() => sb.rpc("remove_money", { p_id: m.id }), "Entry removed")); },
   chase: () => copySheet("WhatsApp reminder", `*MONEY OWING* 🏸\n\n${D.players.map(p => [p.name, owes(p.id)]).filter(x => x[1] > 0).sort((a, b) => b[1] - a[1]).map(x => `${x[0]}: ${dollars(x[1])}`).join("\n")}\n\nPlease pay ${payTo()}. See what it's for in the app:\n${appUrl()}`),
@@ -554,12 +597,35 @@ document.addEventListener("click", e => {
 });
 document.addEventListener("change", e => {
   const d = e.target.dataset;
-  if (d.who || e.target.id === "c-how") chargeSum();
+  if (d.in) {
+    const box = e.target, on = box.checked; box.disabled = true;
+    act(() => sb.rpc("set_attendance", { p_session: d.s, p_status: on ? "in" : null, p_player: d.in })).then(good => {
+      box.disabled = false; if (!good) box.checked = !on;
+      if (good && draw && draw.id === d.s && !draw.teams) { on ? draw.pick.add(d.in) : draw.pick.delete(d.in); render(); }
+    });
+  }
+  else if (e.target.id === "c-night") { chargeNight(); chargeSum(); }
+  else if (d.who || e.target.id === "c-how") chargeSum();
   else if (d.pick) { e.target.checked ? draw.pick.add(d.pick) : draw.pick.delete(d.pick); draw.teams = draw.games = null; render(); }
   else if (d.set) { draw[d.set] = d.set === "ko" ? e.target.value : +e.target.value; plan(); render(); }
 });
 document.addEventListener("input", e => { if (e.target.id === "c-amt") chargeSum(); const x = sheet.open && sheet.querySelector(".err"); if (x) x.textContent = ""; });
 const FORMS = {
+  async guest(f) {
+    const n = $("g-name").value.trim(), sid = f.dataset.s;
+    if (!n) throw new Error("Enter their name.");
+    ok(await sb.rpc("add_guest", { p_session: sid, p_name: n, p_level: +$("g-level").value }));
+    await load().catch(() => {});
+    const p = D.players.find(x => x.name.toLowerCase() === n.toLowerCase());
+    if (p && draw && draw.id === sid) { draw.pick.add(p.id); draw.teams = draw.games = null; }
+    toast(`${n} added`); render();
+    const m = f.dataset.m && D.matches.find(x => x.id === f.dataset.m);
+    m && p ? wildSheet(m, p.id) : sheet.close();
+  },
+  async wild(f) {
+    ok(await sb.rpc("set_wildcard", { p_match: f.dataset.m, p_player: $("w-who").value, p_rest: $("w-rest").checked }));
+    sheet.close(); toast("Wildcard saved"); refresh();
+  },
   async perms(f) {
     ok(await sb.rpc("set_permissions", { p_player: f.dataset.p, p_nights: $("r-can_nights").checked, p_draws: $("r-can_draws").checked, p_money: $("r-can_money").checked }));
     sheet.close(); toast("Permissions saved"); refresh();
@@ -615,7 +681,7 @@ const FORMS = {
     sheet.close(); toast("Night saved"); location.hash = "night"; refresh();
   },
   async player(f) {
-    const row = { name: $("p-name").value.trim(), level: +$("p-level").value, active: $("p-active").checked };
+    const row = { name: $("p-name").value.trim(), level: +$("p-level").value, active: $("p-active").checked && !$("p-guest").checked, is_guest: $("p-guest").checked };
     const r = f.dataset.p ? await sb.from("players").update(row).eq("id", f.dataset.p) : await sb.from("players").insert(row);
     if (r.error && r.error.code === "23505") return toast("There's already a player with that name.");
     ok(r); sheet.close(); toast("Player saved"); refresh();
